@@ -36,7 +36,7 @@ workflows:
             PVRcheevos/rcheevos \
             Dependencies/ZipArchive
           xcodebuild -version
-          xcodebuild -showsdks
+          xcodebuild -showsdks; if ! xcrun -sdk iphoneos metal --version; then xcodebuild -downloadComponent MetalToolchain; fi; xcrun -sdk iphoneos metal --version
           df -h .
           python3 Scripts/z-emulator/validate_source.py
           python3 -m unittest discover -s Scripts/z-emulator -p 'test_verify_ipa.py'
