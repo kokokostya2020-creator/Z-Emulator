@@ -1,0 +1,7 @@
+{
+  "base_commit": "698f7f906016e2613a43e0aa9d906c17a8fca2bc",
+  "patch_sha256": "c846322c6dfc9a35acb52f204edcbaf3b9e5c38855781e42edc386468c995936",
+  "design_revision": "v7-approved",
+  "build_status": "full clean source checkout and local root push passed; five pinned submodules fetched; six physical iPhone ARM64 libretro ZIPs verified; Apple SDK/device pending; v12 verified carousel geometry and bounded swipe safety",
+  "private_media_in_git": false
+}
