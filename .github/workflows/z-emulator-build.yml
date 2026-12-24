@@ -1,0 +1,162 @@
+name: Build Z iPhone IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: z-ios-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TUIST_Z_EMULATOR: "1"
+  TUIST_VERSION: "4.200.0"
+  TUIST_DEV_CATALYST: "0"
+  SWIFT_PACKAGE_ALLOW_WRITING_TO_DIRECTORY: ${{ github.workspace }}/source
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+
+jobs:
+  build:
+    name: Compile Z for iPhone
+    runs-on: xcode-27
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: source
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: Checkout pinned Provenance source
+        uses: actions/checkout@v4
+        with:
+          repository: Provenance-Emu/Provenance
+          ref: 698f7f906016e2613a43e0aa9d906c17a8fca2bc
+          path: source
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: Verify and apply public Z source patch
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 698f7f906016e2613a43e0aa9d906c17a8fca2bc
+          echo 'c846322c6dfc9a35acb52f204edcbaf3b9e5c38855781e42edc386468c995936  ../Z-Emulator.patch' | shasum -a 256 -c -
+          git apply --check --whitespace=error-all ../Z-Emulator.patch
+          git apply ../Z-Emulator.patch
+          git diff --check
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1.6.0
+        with:
+          xcode-version: "27.2"
+
+      - name: Prepare shared libraries
+        run: |
+          git lfs install --skip-repo
+          git submodule update --init --depth 1 \
+            Dependencies/HexColors \
+            Dependencies/SWCompression \
+            Cores/Mednafen/ThirdParty/libchdr \
+            PVRcheevos/rcheevos \
+            Dependencies/ZipArchive
+          test -f PVCoreBridgeRetro/Package.swift
+
+      - name: Check selected toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+          df -h "$RUNNER_TEMP"
+
+      - name: Validate Z-specific source assets and package verifier
+        run: |
+          python3 Scripts/z-emulator/validate_source.py
+          python3 -m unittest discover -s Scripts/z-emulator -p 'test_verify_ipa.py'
+
+      - name: Cache game metadata
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/PVLookupDatabases
+          key: z-lookup-${{ hashFiles('source/Scripts/lookup/databases.lock.json') }}
+
+      - name: Download pinned game metadata
+        run: bash Scripts/lookup/fetch-lookup-databases.sh Scripts/lookup/databases.lock.json LookupDatabases
+
+      - name: Cache graphics shaders
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Provenance/slang-shaders/downloads
+          key: z-shaders-${{ hashFiles('source/Scripts/shaders/slang-shaders.lock.json') }}
+
+      - name: Install pinned project generator
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MISE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if ! command -v mise >/dev/null; then brew install mise; fi
+          for tool in cmake ninja; do
+            command -v "$tool" >/dev/null || brew install "$tool"
+          done
+          mise install "tuist@${TUIST_VERSION}"
+          mise exec -- tuist version | tee /dev/stderr | grep -qx "${TUIST_VERSION}"
+
+      - name: Generate focused Z workspace
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MISE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mise exec -- tuist generate --no-open
+          test -d Provenance-Dev.xcworkspace
+
+      - name: Archive unsigned iOS app
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -workspace Provenance-Dev.xcworkspace \
+            -scheme ZEmulator \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/z-derived" \
+            -archivePath "$RUNNER_TEMP/ZEmulator.xcarchive" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            EXCLUDED_ARCHS=x86_64 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            DEVELOPMENT_TEAM="" ORG_IDENTIFIER=org.z-emulator \
+            MARKETING_VERSION=0.1.0 CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            SWIFT_PACKAGE_ALLOW_WRITING_TO_DIRECTORY="$GITHUB_WORKSPACE/source" \
+            2>&1 | tee "$RUNNER_TEMP/z-build.log"
+
+      - name: Verify and package the IPA
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/ZEmulator.xcarchive/Products/Applications/ZEmulator.app"
+          test -d "$app"
+          python3 Scripts/z-emulator/verify_ipa.py --app "$app"
+          bash Scripts/ci/package-ipa.sh "$app" Z-iPhone.ipa ZEmulator.app --without-extensions
+          python3 Scripts/z-emulator/verify_ipa.py Z-iPhone.ipa
+          unzip -tq Z-iPhone.ipa
+
+      - name: Upload unsigned Z IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Z-iPhone
+          path: source/Z-iPhone.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Save compiler log if the build fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Z-build-log
+          path: ${{ runner.temp }}/z-build.log
+          if-no-files-found: ignore
+          retention-days: 3
