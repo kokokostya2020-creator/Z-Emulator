@@ -1,0 +1,90 @@
+workflows:
+  z-iphone:
+    name: Z iPhone IPA (unsigned)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: 27.2
+      vars:
+        TUIST_Z_EMULATOR: "1"
+        TUIST_VERSION: "4.200.0"
+        TUIST_DEV_CATALYST: "0"
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+    scripts:
+      - name: Fetch and verify pinned Z source
+        script: |
+          set -euo pipefail
+          git init source
+          cd source
+          git remote add origin https://github.com/Provenance-Emu/Provenance.git
+          GIT_LFS_SKIP_SMUDGE=1 git fetch --depth=1 origin 698f7f906016e2613a43e0aa9d906c17a8fca2bc
+          GIT_LFS_SKIP_SMUDGE=1 git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = 698f7f906016e2613a43e0aa9d906c17a8fca2bc
+          echo 'c846322c6dfc9a35acb52f204edcbaf3b9e5c38855781e42edc386468c995936  ../Z-Emulator.patch' | shasum -a 256 -c -
+          git apply --check --whitespace=error-all ../Z-Emulator.patch
+          git apply ../Z-Emulator.patch
+          git diff --check
+      - name: Prepare shared dependencies and validate
+        working_directory: source
+        script: |
+          set -euo pipefail
+          git lfs install --skip-repo
+          git submodule update --init --depth 1 \
+            Dependencies/HexColors \
+            Dependencies/SWCompression \
+            Cores/Mednafen/ThirdParty/libchdr \
+            PVRcheevos/rcheevos \
+            Dependencies/ZipArchive
+          xcodebuild -version
+          xcodebuild -showsdks
+          df -h .
+          python3 Scripts/z-emulator/validate_source.py
+          python3 -m unittest discover -s Scripts/z-emulator -p 'test_verify_ipa.py'
+          bash Scripts/lookup/fetch-lookup-databases.sh Scripts/lookup/databases.lock.json LookupDatabases
+      - name: Generate Xcode workspace
+        working_directory: source
+        script: |
+          set -euo pipefail
+          export SWIFT_PACKAGE_ALLOW_WRITING_TO_DIRECTORY="$PWD"
+          if ! command -v mise >/dev/null; then brew install mise; fi
+          for tool in cmake ninja; do
+            command -v "$tool" >/dev/null || brew install "$tool"
+          done
+          mise install "tuist@${TUIST_VERSION}"
+          mise exec -- tuist version | grep -qx "${TUIST_VERSION}"
+          mise exec -- tuist generate --no-open
+          test -d Provenance-Dev.xcworkspace
+      - name: Archive unsigned iPhone app
+        working_directory: source
+        script: |
+          set -euo pipefail
+          export SWIFT_PACKAGE_ALLOW_WRITING_TO_DIRECTORY="$PWD"
+          xcodebuild archive \
+            -workspace Provenance-Dev.xcworkspace \
+            -scheme ZEmulator \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$CM_BUILD_DIR/z-derived" \
+            -archivePath "$CM_BUILD_DIR/ZEmulator.xcarchive" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            EXCLUDED_ARCHS=x86_64 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            DEVELOPMENT_TEAM="" ORG_IDENTIFIER=org.z-emulator \
+            MARKETING_VERSION=0.1.0 CURRENT_PROJECT_VERSION="${BUILD_NUMBER:-1}" \
+            SWIFT_PACKAGE_ALLOW_WRITING_TO_DIRECTORY="$PWD" \
+            2>&1 | tee "$CM_BUILD_DIR/z-build.log"
+      - name: Verify and package IPA
+        working_directory: source
+        script: |
+          set -euo pipefail
+          app="$CM_BUILD_DIR/ZEmulator.xcarchive/Products/Applications/ZEmulator.app"
+          test -d "$app"
+          python3 Scripts/z-emulator/verify_ipa.py --app "$app"
+          bash Scripts/ci/package-ipa.sh "$app" "$CM_BUILD_DIR/Z-iPhone.ipa" ZEmulator.app --without-extensions
+          python3 Scripts/z-emulator/verify_ipa.py "$CM_BUILD_DIR/Z-iPhone.ipa"
+          unzip -tq "$CM_BUILD_DIR/Z-iPhone.ipa"
+    artifacts:
+      - Z-iPhone.ipa
+      - z-build.log
