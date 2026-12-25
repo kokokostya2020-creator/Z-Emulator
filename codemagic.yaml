@@ -2,7 +2,7 @@ workflows:
   z-iphone:
     name: Z iPhone IPA (unsigned)
     instance_type: mac_mini_m2
-    max_build_duration: 120
+    max_build_duration: 27
     environment:
       xcode: 27.2
       vars:
@@ -134,18 +134,37 @@ workflows:
       - name: Verify and package IPA
         working_directory: source
         script: |
-          set -euo pipefail
+          set -euxo pipefail
+          exec > >(tee "$CM_BUILD_DIR/z-package.log") 2>&1
           app="$CM_BUILD_DIR/ZEmulator.xcarchive/Products/Applications/ZEmulator.app"
           test -d "$app"
+          # Save the unsigned candidate before validation. Never publish it as
+          # the verified release unless all checks below have passed.
+          bash Scripts/ci/package-ipa.sh "$app" "$CM_BUILD_DIR/Z-iPhone-candidate.ipa" ZEmulator.app --without-extensions
           test "$(/usr/libexec/PlistBuddy -c 'Print :ZARMSX2InterpreterABI' "$app/Frameworks/armsx2.libretro.framework/Info.plist")" = 1
           xcrun nm -gU "$app/Frameworks/armsx2.libretro.framework/armsx2.libretro" > "$CM_BUILD_DIR/z-interpreter-exports.txt"
           grep -q '_z_armsx2_interpreter_abi$' "$CM_BUILD_DIR/z-interpreter-exports.txt"
-          strings "$app/ZEmulator" > "$CM_BUILD_DIR/z-app-strings.txt"
-          grep -q 'libarchive 3.8.12' "$CM_BUILD_DIR/z-app-strings.txt"
+          # Xcode embeds PVArchiving as a dynamic Swift package framework;
+          # libarchive is linked into that framework, not the app executable.
+          # The pinned version was already checked by the native archive tests.
+          shopt -s nullglob
+          archive_frameworks=("$app"/Frameworks/PVArchiving*_PackageProduct.framework)
+          test "${#archive_frameworks[@]}" -eq 1
+          archive_framework="${archive_frameworks[0]}"
+          archive_executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$archive_framework/Info.plist")"
+          xcrun nm -U "$archive_framework/$archive_executable" > "$CM_BUILD_DIR/z-archive-symbols.txt"
+          for symbol in archive_read_support_format_7zip archive_read_support_format_rar archive_read_support_format_rar5 archive_read_data; do
+            grep -Eq "[[:space:]]_${symbol}$" "$CM_BUILD_DIR/z-archive-symbols.txt"
+          done
           python3 Scripts/z-emulator/verify_ipa.py --app "$app"
-          bash Scripts/ci/package-ipa.sh "$app" "$CM_BUILD_DIR/Z-iPhone.ipa" ZEmulator.app --without-extensions
-          python3 Scripts/z-emulator/verify_ipa.py "$CM_BUILD_DIR/Z-iPhone.ipa"
-          unzip -tq "$CM_BUILD_DIR/Z-iPhone.ipa"
+          python3 Scripts/z-emulator/verify_ipa.py "$CM_BUILD_DIR/Z-iPhone-candidate.ipa"
+          unzip -tq "$CM_BUILD_DIR/Z-iPhone-candidate.ipa"
+          mv "$CM_BUILD_DIR/Z-iPhone-candidate.ipa" "$CM_BUILD_DIR/Z-iPhone.ipa"
     artifacts:
       - Z-iPhone.ipa
+      - Z-iPhone-candidate.ipa
       - z-build.log
+      - z-package.log
+      - z-archive-tests.log
+      - z-interpreter-exports.txt
+      - z-archive-symbols.txt
