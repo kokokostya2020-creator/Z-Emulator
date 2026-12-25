@@ -2741,11 +2741,87 @@ index 0000000000000000000000000000000000000000..816a9a8f55d818686c2b0f2f20da54b4
 +	<string>862ca352-4607-4f8e-8c77-1248fa68ca3a</string>
 +</dict>
 +</plist>
+diff --git a/PVArchiving/Sources/PVArchiving/Backends/ArchiveOutputPath.swift b/PVArchiving/Sources/PVArchiving/Backends/ArchiveOutputPath.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..62035d7e248c704ba0884c658ff1edf8b07bc2fd
+--- /dev/null
++++ b/PVArchiving/Sources/PVArchiving/Backends/ArchiveOutputPath.swift
+@@ -0,0 +1,62 @@
++import Foundation
++
++/// Resolves archive names against a freshly created extraction directory without
++/// relying on raw URL string prefixes (aliases and trailing separators differ on iOS).
++enum ArchiveOutputPath {
++    static func prepare(_ name: String, in destination: URL, format: String) throws -> URL {
++        let manager = FileManager.default
++        let normalized = name.replacingOccurrences(of: "\\", with: "/")
++        let rawParts = normalized.split(separator: "/").map(String.init)
++        let parts = rawParts.filter { $0 != "." }
++        guard !normalized.hasPrefix("/"), !parts.isEmpty,
++              !parts.contains(".."), !parts.contains(where: { $0.contains("\0") }),
++              !(parts.first?.contains(":") ?? false) else {
++            throw ArchiveError.extractionFailed("Unsafe \(format) entry path: \(name)")
++        }
++
++        let root = destination.resolvingSymlinksInPath().standardizedFileURL
++        let rootParts = root.pathComponents
++        func ensureContained(_ url: URL) throws {
++            let components = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
++            guard components.count > rootParts.count,
++                  Array(components.prefix(rootParts.count)) == rootParts else {
++                throw ArchiveError.extractionFailed("Unsafe \(format) entry path: \(name)")
++            }
++        }
++        func ensureNotLink(_ url: URL) throws {
++            if (try? manager.destinationOfSymbolicLink(atPath: url.path)) != nil {
++                throw ArchiveError.extractionFailed("Unsafe \(format) symbolic link: \(name)")
++            }
++        }
++
++        var parent = root
++        for component in parts.dropLast() {
++            parent = parent.appendingPathComponent(component, isDirectory: true)
++            try ensureNotLink(parent)
++            try ensureContained(parent)
++            var isDirectory: ObjCBool = false
++            if manager.fileExists(atPath: parent.path, isDirectory: &isDirectory) {
++                guard isDirectory.boolValue else {
++                    throw ArchiveError.extractionFailed("Conflicting \(format) file and folder: \(name)")
++                }
++            } else {
++                try manager.createDirectory(at: parent, withIntermediateDirectories: false)
++            }
++        }
++        let leaf = parts[parts.count - 1]
++        var output = parent.appendingPathComponent(leaf, isDirectory: false)
++        try ensureNotLink(output)
++        try ensureContained(output)
++
++        // Case-insensitive/Unicode-equivalent names can collide on iOS even
++        // when the archive has separate entries. Preserve both without overwrite.
++        if manager.fileExists(atPath: output.path) {
++            let staging = root.appendingPathComponent("entry-" + UUID().uuidString, isDirectory: true)
++            try ensureContained(staging)
++            try manager.createDirectory(at: staging, withIntermediateDirectories: false)
++            output = staging.appendingPathComponent(leaf, isDirectory: false)
++            try ensureContained(output)
++        }
++        return output
++    }
++}
 diff --git a/PVArchiving/Sources/PVArchiving/Backends/RarBackend.swift b/PVArchiving/Sources/PVArchiving/Backends/RarBackend.swift
-index d09932fdb1d74daf5cf22c3986d2b098cfb74301..c08de4951aede86d20fb4e09e4f8d4f21cd8fa79 100644
+index d09932fdb1d74daf5cf22c3986d2b098cfb74301..d7d73c6c5956bf05720a85c615297a98c51b2d93 100644
 --- a/PVArchiving/Sources/PVArchiving/Backends/RarBackend.swift
 +++ b/PVArchiving/Sources/PVArchiving/Backends/RarBackend.swift
-@@ -29,24 +29,65 @@ public struct RarBackend: ArchiveExtractorBackend {
+@@ -6,7 +6,6 @@
+ //
+ 
+ import Foundation
+-import PVLogging
+ #if canImport(Unrar)
+ import Unrar
+ #endif
+@@ -29,24 +28,66 @@ public struct RarBackend: ArchiveExtractorBackend {
                      try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
                      #if canImport(Unrar)
                      let archive = try Archive(path: source.path)
@@ -2774,21 +2850,22 @@ index d09932fdb1d74daf5cf22c3986d2b098cfb74301..c08de4951aede86d20fb4e09e4f8d4f2
 +                    let files = entries.filter { !$0.directory }
 +                    let total = max(files.count, 1)
 +                    guard !files.isEmpty else { throw ArchiveError.extractionFailed("RAR archive has no files.") }
++                    // Unrar.swift 0.6 matches by raw filename alone. Exact repeated
++                    // entries are safe to coalesce only if the data fingerprint agrees.
++                    var seen: [String: Unrar.Entry] = [:]
 +                    for (i, entry) in files.enumerated() {
++                        try Task.checkCancellation()
 +                        guard !entry.encrypted else { throw ArchiveError.extractionFailed("The RAR archive is password protected.") }
-+                        let normalized = entry.fileName.replacingOccurrences(of: "\\", with: "/")
-+                        let parts = normalized.split(separator: "/").map(String.init)
-+                        guard !normalized.hasPrefix("/"), !parts.isEmpty,
-+                              !parts.contains(".."), !parts.contains("."),
-+                              !(parts.first?.contains(":") ?? false) else {
-+                            throw ArchiveError.extractionFailed("Unsafe RAR entry path.")
++                        if let earlier = seen[entry.fileName] {
++                            guard earlier.uncompressedSize == entry.uncompressedSize,
++                                  earlier.crc32 == entry.crc32 else {
++                                throw ArchiveError.extractionFailed("Conflicting duplicate RAR entry: \(entry.fileName)")
++                            }
++                            progress(Double(i + 1) / Double(total))
++                            continue
 +                        }
-+                        let fullPath = destination.appendingPathComponent(parts.joined(separator: "/"))
-+                        guard fullPath.standardizedFileURL.path.hasPrefix(destination.standardizedFileURL.path + "/"),
-+                              !FileManager.default.fileExists(atPath: fullPath.path) else {
-+                            throw ArchiveError.extractionFailed("Unsafe or duplicate RAR entry path.")
-+                        }
-+                        try FileManager.default.createDirectory(at: fullPath.deletingLastPathComponent(), withIntermediateDirectories: true)
++                        seen[entry.fileName] = entry
++                        let fullPath = try ArchiveOutputPath.prepare(entry.fileName, in: destination, format: "RAR")
 +                        guard FileManager.default.createFile(atPath: fullPath.path, contents: nil) else {
 +                            throw ArchiveError.extractionFailed("Cannot create extracted file.")
 +                        }
@@ -2828,7 +2905,7 @@ index d09932fdb1d74daf5cf22c3986d2b098cfb74301..c08de4951aede86d20fb4e09e4f8d4f2
                      #else
                      throw ArchiveError.backendUnavailable("Unrar")
 diff --git a/PVArchiving/Sources/PVArchiving/Backends/SevenZipBackend.swift b/PVArchiving/Sources/PVArchiving/Backends/SevenZipBackend.swift
-index a5975ce36ef8a4c2e2116246f408eb9b6ff4c97d..c5348d61147e4cad8a57912a4bfa62c95fe0a9fb 100644
+index a5975ce36ef8a4c2e2116246f408eb9b6ff4c97d..c1ba633e0088c93303b01f649db9e066c07e8fce 100644
 --- a/PVArchiving/Sources/PVArchiving/Backends/SevenZipBackend.swift
 +++ b/PVArchiving/Sources/PVArchiving/Backends/SevenZipBackend.swift
 @@ -44,6 +44,9 @@ public struct SevenZipBackend: ArchiveExtractorBackend, ArchiveListingBackend {
@@ -2841,7 +2918,7 @@ index a5975ce36ef8a4c2e2116246f408eb9b6ff4c97d..c5348d61147e4cad8a57912a4bfa62c9
                              WLOG("PLzmaSDK failed: \(error.localizedDescription). Falling back to SWCompression.")
                              try extractSWCompression(from: source, to: destination, yield: { continuation.yield($0) }, progress: progress)
                          }
-@@ -77,28 +80,25 @@ public struct SevenZipBackend: ArchiveExtractorBackend, ArchiveListingBackend {
+@@ -77,29 +80,13 @@ public struct SevenZipBackend: ArchiveExtractorBackend, ArchiveListingBackend {
                  throw ArchiveError.extractionFailed("7z archive is empty")
              }
  
@@ -2860,7 +2937,7 @@ index a5975ce36ef8a4c2e2116246f408eb9b6ff4c97d..c5348d61147e4cad8a57912a4bfa62c9
                  let item = try decoder.item(at: i)
                  guard !item.isDir else { continue }
                  let name = try item.path().description
-                 // Zip-slip guard: strip `..`/`.` and reject escapes (mirrors RarBackend).
+-                // Zip-slip guard: strip `..`/`.` and reject escapes (mirrors RarBackend).
 -                let sanitized = name
 -                    .components(separatedBy: "/")
 -                    .filter { !$0.isEmpty && $0 != ".." && $0 != "." }
@@ -2868,21 +2945,11 @@ index a5975ce36ef8a4c2e2116246f408eb9b6ff4c97d..c5348d61147e4cad8a57912a4bfa62c9
 -                guard !sanitized.isEmpty else { continue }
 -                let fullPath = destination.appendingPathComponent(sanitized)
 -                guard fullPath.path.hasPrefix(destination.path) else { continue }
-+                let normalized = name.replacingOccurrences(of: "\\", with: "/")
-+                let parts = normalized.split(separator: "/").map(String.init)
-+                guard !normalized.hasPrefix("/"), !parts.isEmpty,
-+                      !parts.contains(".."), !parts.contains("."),
-+                      !(parts.first?.contains(":") ?? false) else {
-+                    throw ArchiveError.extractionFailed("Unsafe 7z entry path.")
-+                }
-+                let fullPath = destination.appendingPathComponent(parts.joined(separator: "/"))
-+                guard fullPath.standardizedFileURL.path.hasPrefix(destination.standardizedFileURL.path + "/"),
-+                      !FileManager.default.fileExists(atPath: fullPath.path) else {
-+                    throw ArchiveError.extractionFailed("Unsafe or duplicate 7z entry path.")
-+                }
-                 try FileManager.default.createDirectory(at: fullPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+-                try FileManager.default.createDirectory(at: fullPath.deletingLastPathComponent(), withIntermediateDirectories: true)
++                let fullPath = try ArchiveOutputPath.prepare(name, in: destination, format: "7z")
                  let outStream = try OutStream(path: try Path(fullPath.path))
                  let streams = try ItemOutStreamArray()
+                 try streams.add(item: item, stream: outStream)
 diff --git a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift
 index 997d08a66fff074029387bd46dc4a9dccc88758b..cf0948948a02b6648b44539b4b6350d9869ef738 100644
 --- a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift
@@ -3176,8 +3243,22 @@ index 063eb4181fadee2ca744302646364eaa6939e28e..58452dc30dca1a63046a4aa2060ba332
          if sysID == .SNES && port < 2 {
              guard MouseGameRegistry.shared.snesMousePortIndex(md5: romMD5, title: romTitleForLookup) == port else { return nil }
              // A saved mouse on the other port already consumes the shared relative motion.
+diff --git a/PVLibrary/Sources/PVLibrary/DirectoryWatcher/DirectoryWatcher.swift b/PVLibrary/Sources/PVLibrary/DirectoryWatcher/DirectoryWatcher.swift
+index 148c0ebcffc8e72eb0ab9e6957ec29217e7b3625..541f110ba5e7e963afadc48eace48fe0e52c9a4e 100644
+--- a/PVLibrary/Sources/PVLibrary/DirectoryWatcher/DirectoryWatcher.swift
++++ b/PVLibrary/Sources/PVLibrary/DirectoryWatcher/DirectoryWatcher.swift
+@@ -321,7 +321,8 @@ public final class DirectoryWatcher: ObservableObject {
+ 
+         // Check file size for 7z files before attempting extraction
+         // This provides a clearer error message than waiting for the extractor to fail
+-        if archiveType == .sevenZip {
++        if archiveType == .sevenZip,
++           Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool != true {
+             if let attributes = try? FileManager.default.attributesOfItem(atPath: filePath.path),
+                let fileSize = attributes[.size] as? Int64 {
+                 let maxSize: Int64 = 1_000_000_000 // 1GB
 diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift
-index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..d2fc98a7dc077c1fefe1a2bd7fa862aa04ef1666 100644
+index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..7987fc4a919482134d714111d4fe65c4f7992357 100644
 --- a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift
 +++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift
 @@ -2746,6 +2746,11 @@ public final class GameImporter: GameImporting, ObservableObject {
@@ -3214,7 +3295,75 @@ index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..d2fc98a7dc077c1fefe1a2bd7fa862aa
          ]
  
          guard let extractor = extractors[archiveType] else {
-@@ -3089,21 +3089,10 @@ public final class GameImporter: GameImporting, ObservableObject {
+@@ -2949,8 +2949,6 @@ public final class GameImporter: GameImporting, ObservableObject {
+         // Extract files flatly (preserve only filenames, flatten directory structure)
+         var extractedFiles: [URL] = []
+         var extractionError: Error?
+-        // Track processed filenames to detect legitimate conflicts (multiple files with same name in archive)
+-        var processedFilenames = Set<String>()
+ 
+         do {
+             // For 7z files, add a small delay after extraction to ensure async writes complete
+@@ -3005,54 +3003,10 @@ public final class GameImporter: GameImporting, ObservableObject {
+                     continue
+                 }
+ 
+-                // Flatten: only use filename, ignore directory structure
+-                let fileName = extractedFile.lastPathComponent
+-                let flatDestination = tempExtractionDir.appendingPathComponent(fileName)
+-
+-                // If file is in a subdirectory, move it to the root
+-                if extractedFile.deletingLastPathComponent() != tempExtractionDir {
+-                    // Only rename if we've already processed a file with this name in this extraction session
+-                    // This prevents false positives from file system checks
+-                    var finalFlatURL = flatDestination
+-                    if processedFilenames.contains(fileName.lowercased()) {
+-                        // Legitimate conflict: multiple files with same name in archive
+-                        var counter = 1
+-                        let nameWithoutExt = flatDestination.deletingPathExtension().lastPathComponent
+-                        let ext = flatDestination.pathExtension
+-                        repeat {
+-                            let newName = ext.isEmpty ? "\(nameWithoutExt)_\(counter)" : "\(nameWithoutExt)_\(counter).\(ext)"
+-                            finalFlatURL = tempExtractionDir.appendingPathComponent(newName)
+-                            counter += 1
+-                        } while processedFilenames.contains(finalFlatURL.lastPathComponent.lowercased())
+-                    }
+-
+-                    if extractedFile != finalFlatURL {
+-                        try FileManager.default.moveItem(at: extractedFile, to: finalFlatURL)
+-                    }
+-                    extractedFiles.append(finalFlatURL)
+-                    processedFilenames.insert(finalFlatURL.lastPathComponent.lowercased())
+-                } else {
+-                    // File is already in root - check if we've seen this filename before
+-                    if processedFilenames.contains(fileName.lowercased()) {
+-                        // Legitimate conflict: rename it
+-                        var counter = 1
+-                        let nameWithoutExt = flatDestination.deletingPathExtension().lastPathComponent
+-                        let ext = flatDestination.pathExtension
+-                        var finalFlatURL = flatDestination
+-                        repeat {
+-                            let newName = ext.isEmpty ? "\(nameWithoutExt)_\(counter)" : "\(nameWithoutExt)_\(counter).\(ext)"
+-                            finalFlatURL = tempExtractionDir.appendingPathComponent(newName)
+-                            counter += 1
+-                        } while FileManager.default.fileExists(atPath: finalFlatURL.path) || processedFilenames.contains(finalFlatURL.lastPathComponent.lowercased())
+-
+-                        try FileManager.default.moveItem(at: extractedFile, to: finalFlatURL)
+-                        extractedFiles.append(finalFlatURL)
+-                        processedFilenames.insert(finalFlatURL.lastPathComponent.lowercased())
+-                    } else {
+-                        extractedFiles.append(extractedFile)
+-                        processedFilenames.insert(fileName.lowercased())
+-                    }
+-                }
++                // Do not move/rename files while the producer is still extracting.
++                // A nested file can otherwise occupy the path of a later root entry.
++                // moveBatchExtractedFiles performs collision-safe flattening AFTER the stream ends.
++                extractedFiles.append(extractedFile)
+             }
+ 
+             ILOG("Extraction stream completed. Processed \(fileCount) files, \(extractedFiles.count) valid files")
+@@ -3089,21 +3043,10 @@ public final class GameImporter: GameImporting, ObservableObject {
              if let archiveError = error as? ArchiveError {
                  ELOG("ArchiveError details: \(archiveError)")
              }
@@ -20374,6 +20523,123 @@ index 0000000000000000000000000000000000000000..a98c7a92654366394352ae4c8022c893
 +        shade=int(18+38*lit+15*(1-rr)+dots)
 +        pixels[xx,yy]=(shade,shade+2,shade+7,min(255,int((1-rr)*size*1.5)))
 +im.save(DEST/"stick.png",optimize=True)
+diff --git a/Scripts/z-emulator/test_archive_paths.py b/Scripts/z-emulator/test_archive_paths.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c694555c5fc0ffd6f7636a94d159b652c3d3df9c
+--- /dev/null
++++ b/Scripts/z-emulator/test_archive_paths.py
+@@ -0,0 +1,111 @@
++"""A synthetic RAR4 fixture exercises the actual pinned Unrar backend, not ROMs."""
++import pathlib
++import shutil
++import struct
++import subprocess
++import tempfile
++import unittest
++import zlib
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++BASE = ROOT / "PVArchiving/Sources"
++BACKENDS = BASE / "PVArchiving/Backends"
++
++def rar4(entries):
++    def header(kind, flags, body):
++        raw = struct.pack("<BHH", kind, flags, 7 + len(body)) + body
++        return struct.pack("<H", zlib.crc32(raw) & 0xFFFF) + raw
++    result = bytearray(b"Rar!\x1a\x07\x00")
++    result += header(0x73, 0, b"\x00" * 6)
++    for name, data in entries:
++        n = name.encode("ascii")
++        result += header(0x74, 0x8000, struct.pack(
++            "<IIBIIBBHI", len(data), len(data), 2, zlib.crc32(data),
++            0x58210000, 20, 0x30, len(n), 0x20
++        ) + n)
++        result += data
++    result += header(0x7b, 0, b"")
++    return bytes(result)
++
++class ArchivePathTests(unittest.TestCase):
++    def test_both_backends_and_no_midstream_move(self):
++        for name in ("RarBackend.swift", "SevenZipBackend.swift"):
++            self.assertIn("ArchiveOutputPath.prepare(", (BACKENDS/name).read_text())
++        importer = (ROOT / "PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift").read_text()
++        b = importer.index("for try await extractedFile in extractor.extract")
++        e = importer.index('ILOG("Extraction stream completed.', b)
++        self.assertNotIn("moveItem(", importer[b:e])
++        self.assertIn("extractedFiles.append(extractedFile)", importer[b:e])
++        watcher = (ROOT / "PVLibrary/Sources/PVLibrary/DirectoryWatcher/DirectoryWatcher.swift").read_text()
++        self.assertIn('Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool != true', watcher)
++
++    @unittest.skipUnless(shutil.which("swift") and shutil.which("swiftc"), "Swift compiler unavailable")
++    def test_real_rar_backend(self):
++        with tempfile.TemporaryDirectory() as folder:
++            root = pathlib.Path(folder)
++            package = root / "testpkg"
++            src = package / "Sources/ArchiveCheck"
++            src.mkdir(parents=True)
++            (package / "Package.swift").write_text("""// swift-tools-version:5.9
++import PackageDescription
++let package = Package(name: "ArchiveCheck", platforms: [.macOS(.v13)],
++ dependencies: [.package(url: "https://github.com/mtgto/Unrar.swift.git", exact: "0.6.0")],
++ targets: [.executableTarget(name: "ArchiveCheck",
++ dependencies: [.product(name: "Unrar", package: "Unrar.swift")])])
++""")
++            for file in (
++                BACKENDS/"RarBackend.swift", BACKENDS/"ArchiveOutputPath.swift",
++                BASE/"PVArchivingFormats/ArchiveError.swift",
++                BASE/"PVArchivingFormats/ArchiveFormat.swift",
++                BASE/"PVArchivingFormats/ArchiveEntryInfo.swift",
++                BASE/"PVArchiving/ArchiveExtractorBackend.swift",
++            ):
++                shutil.copyfile(file, src/file.name)
++            (root/"fixture.rar").write_bytes(rar4([
++                ("nested\\game.iso", b"nested-disc"), ("game.iso", b"root-disc"),
++                ("nested\\game.iso", b"nested-disc"),
++                ("nested\\track.cue", b"cue-data"),
++            ]))
++            (root/"conflict.rar").write_bytes(rar4([("same.iso",b"one"),("same.iso",b"two")]))
++            (src/"Check.swift").write_text(r"""import Foundation
++@main struct Check {
++    static func main() async throws {
++        let fm = FileManager.default
++        let base = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
++        let sandbox = base.appendingPathComponent("extraction", isDirectory: true)
++        try fm.createDirectory(at: sandbox, withIntermediateDirectories: true)
++        let alias = base.appendingPathComponent("alias", isDirectory: true)
++        try fm.createSymbolicLink(at: alias, withDestinationURL: sandbox)
++        let safe = try ArchiveOutputPath.prepare("./folder\\disc #1%.iso", in: alias, format: "test")
++        try Data("first".utf8).write(to: safe)
++        let collision = try ArchiveOutputPath.prepare("folder/disc #1%.iso", in: alias, format: "test")
++        precondition(safe != collision && safe.lastPathComponent == collision.lastPathComponent)
++        try Data("second".utf8).write(to: collision)
++        let original = try Data(contentsOf: safe)
++        precondition(original == Data("first".utf8))
++        let childLink = sandbox.appendingPathComponent("link")
++        try fm.createSymbolicLink(at: childLink, withDestinationURL: base)
++        for name in ["../outside.iso", "/absolute.iso", "C:\\drive.iso", "link/outside.iso", "folder/../../outside.iso"] {
++            do { _ = try ArchiveOutputPath.prepare(name, in: alias, format: "test"); fatalError("unsafe name accepted: \(name)") }
++            catch { }
++        }
++        var bodies: [String] = []
++        for try await file in RarBackend().extract(at: base.appendingPathComponent("fixture.rar"), to: alias, progress: { _ in }) {
++            bodies.append(String(decoding: try Data(contentsOf: file), as: UTF8.self))
++        }
++        precondition(bodies.sorted() == ["cue-data","nested-disc","root-disc"])
++        do {
++            for try await _ in RarBackend().extract(at: base.appendingPathComponent("conflict.rar"),
++                to: base.appendingPathComponent("conflict", isDirectory:true), progress: { _ in }) {}
++            fatalError("conflicting duplicate not rejected")
++        } catch {
++            precondition(error.localizedDescription.contains("Conflicting duplicate RAR entry"))
++        }
++        print("Real RAR streaming regression passed")
++    }
++}
++""")
++            subprocess.run(["swift", "run", "--package-path", str(package), "ArchiveCheck", str(root)], check=True, timeout=360)
++
++if __name__ == "__main__":
++    unittest.main()
 diff --git a/Scripts/z-emulator/test_import_probe.py b/Scripts/z-emulator/test_import_probe.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..fafea11b61f4b717eea9f9a2cd4b025f47c9cca9
