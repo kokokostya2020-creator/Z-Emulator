@@ -1,7 +1,7 @@
 {
   "base_commit": "698f7f906016e2613a43e0aa9d906c17a8fca2bc",
-  "patch_sha256": "11450fdb6c2c2d4e1861d6878c99d116e12de575f98b3f5860f9cb02b7b9aff5",
+  "patch_sha256": "9c4d9aad86d40c137cb0b3082787bb82312b17722bce127940e0dcd60075e556",
   "design_revision": "v7-approved",
-  "build_status": "v13: fixes RAR rejection, disk-streaming archives, explicit import queue handoff, empty startup, automatic disc and genre identification; Xcode compilation pending",
+  "build_status": "v16: RAR/7z import, Latin Z, circular Home, per-game configurable autosaves, transparent final import case; source checks passed, Xcode compilation pending",
   "private_media_in_git": false
 }
