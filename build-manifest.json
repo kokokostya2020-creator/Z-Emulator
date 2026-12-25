@@ -1,7 +1,7 @@
 {
   "base_commit": "698f7f906016e2613a43e0aa9d906c17a8fca2bc",
-  "patch_sha256": "2ef7ec8f9d2685d3b5d2dc034044defabb8de528b21032eb320628ee7b213013",
+  "patch_sha256": "419e75539b5b2c460ea46c18a75ccdad25e1e02f497f46caec7e9dd45dedb299",
   "design_revision": "v7-approved",
-  "build_status": "v19: RAR/7z safe canonical extraction, duplicate data validation, defer flattening until extraction finished; actual RAR regression in Codemagic; iPhone retest pending",
+  "build_status": "v20: automatic single-tap launch, JIT preflight, archive aliases and safe extraction, real compressed disc fixtures; iPhone verification pending",
   "private_media_in_git": false
 }
