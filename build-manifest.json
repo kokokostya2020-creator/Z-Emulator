@@ -1,8 +1,8 @@
 {
   "base_commit": "698f7f906016e2613a43e0aa9d906c17a8fca2bc",
-  "patch_sha256": "63df42bb399e4dc6521335d4a3e50dd3b1b7dc3ec8b04afd98f715e7e96d6a1a",
+  "patch_sha256": "19e9335512a3fa5fecff54a5a9d5d28809270cc1910eabc5d47eeec981707604",
   "design_revision": "v10-graphite-coverflow-profile",
-  "build_status": "v24: native 7z streaming, verified local BIOS recognition, optional startup movie, graphitic shelf, profile and real achievement receipts; CI and phone testing pending",
+  "build_status": "v25: fix native XZ build target liblzma; runtime testing pending",
   "private_media_in_git": false,
   "armsx2_source_commit": "6982e723fe03c67f5101561c87029e216cc48db7",
   "archive_source_commit": "68acf70c1fb6e490e45bbd0c29590945c29a069d"

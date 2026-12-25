@@ -22130,7 +22130,7 @@ index 0000000000000000000000000000000000000000..89a8e4bb35fa6ccead49c3278f4e70aa
 +xcrun install_name_tool -id @rpath/armsx2.libretro.framework/armsx2.libretro "$out/armsx2_libretro.dylib"
 diff --git a/Scripts/z-emulator/build_z_archive.sh b/Scripts/z-emulator/build_z_archive.sh
 new file mode 100644
-index 0000000000000000000000000000000000000000..93d4940721446fd755abae7bc7eb9a4f4db6ad55
+index 0000000000000000000000000000000000000000..25e4bcbfc3fcc732efcceb1ac7ba7983bfef854f
 --- /dev/null
 +++ b/Scripts/z-emulator/build_z_archive.sh
 @@ -0,0 +1,78 @@
@@ -22167,7 +22167,7 @@ index 0000000000000000000000000000000000000000..93d4940721446fd755abae7bc7eb9a4f
 +    cmake -S "$work/xz" -B "$b/xz-build" "${args[@]}" \
 +      -DXZ_NLS=OFF -DXZ_DOC=OFF -DBUILD_TESTING=OFF \
 +      -DXZ_TOOL_XZ=OFF -DXZ_TOOL_XZDEC=OFF -DXZ_TOOL_LZMADEC=OFF -DXZ_TOOL_LZMAINFO=OFF
-+    cmake --build "$b/xz-build" --target lzma --parallel 6
++    cmake --build "$b/xz-build" --target liblzma --parallel 6
 +    cmake --install "$b/xz-build"
 +    cmake -S "$work/zstd/build/cmake" -B "$b/zstd-build" "${args[@]}" \
 +      -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_TESTS=OFF -DZSTD_BUILD_SHARED=OFF -DZSTD_BUILD_STATIC=ON
