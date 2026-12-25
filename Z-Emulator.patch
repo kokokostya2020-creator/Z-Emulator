@@ -146,6 +146,25 @@ index 0000000000000000000000000000000000000000..98df50f803067daabeecdc8025a83bd4
 +          path: ${{ runner.temp }}/z-build.log
 +          if-no-files-found: ignore
 +          retention-days: 3
+diff --git a/CoresRetro/RetroArch/scripts/make_frameworks_retroarch.sh b/CoresRetro/RetroArch/scripts/make_frameworks_retroarch.sh
+index e933aac3996fc980cfce7b465df37dfd71122a02..1f833bda5a3f61f17317541c18684152af87143a 100755
+--- a/CoresRetro/RetroArch/scripts/make_frameworks_retroarch.sh
++++ b/CoresRetro/RetroArch/scripts/make_frameworks_retroarch.sh
+@@ -433,6 +433,14 @@ for dylib in $(find "$BASE_DIR"/modules -maxdepth 1 -type f -regex '.*libretro.*
+         ln -sf "Versions/Current/$fwName" "$fwDir/$fwName"
+     fi
+ 
++    if [ "$fwName" = armsx2.libretro ] && [ -n "${Z_ARMSX2_CORE_PATH:-}" ]; then
++        test "$MF_PLATFORM_FAMILY" = iOS || exit 1
++        xcrun nm -gU "$fwDir/$fwName" > "$fwDir/z-interpreter-symbols.tmp"
++        grep -q '_z_armsx2_interpreter_abi$' "$fwDir/z-interpreter-symbols.tmp" || exit 1
++        rm "$fwDir/z-interpreter-symbols.tmp"
++        /usr/libexec/PlistBuddy -c 'Add :ZARMSX2InterpreterABI integer 1' "$fwDir/Info.plist" || exit 1
++    fi
++
+     # Validate the executable was created inside the framework
+     if [ ! -f "$fwDir/$fwName" ] && [ ! -L "$fwDir/$fwName" ]; then
+         echo "MakeFrameworks: ERROR — framework ${fwName}.framework has no executable!" >&2
 diff --git a/Dev/Config/Z-Info.plist b/Dev/Config/Z-Info.plist
 new file mode 100644
 index 0000000000000000000000000000000000000000..816a9a8f55d818686c2b0f2f20da54b4873955f7
@@ -3413,6 +3432,45 @@ index 063eb4181fadee2ca744302646364eaa6939e28e..58452dc30dca1a63046a4aa2060ba332
          if sysID == .SNES && port < 2 {
              guard MouseGameRegistry.shared.snesMousePortIndex(md5: romMD5, title: romTitleForLookup) == port else { return nil }
              // A saved mouse on the other port already consumes the shared relative motion.
+diff --git a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroFrontend.mm b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroFrontend.mm
+index d29d3fd59f3b171f9ed0eeaa4d5b75e81bbeb38f..afe061cab404b043c3e980c8e59d32d320af54d3 100644
+--- a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroFrontend.mm
++++ b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroFrontend.mm
+@@ -3601,8 +3601,13 @@ static bool thin_environment(unsigned cmd, void *data) {
+         return NO;
+     }
+ #endif
+-    // These builds can allocate executable memory in static constructors, before retro_init.
+-    if (([self.coreIdentifier isEqualToString:@"armsx2.libretro.framework"] ||
++    // Stock builds can allocate executable memory before retro_init. Only our own
++    // build, compiled interpreter-only and marked during packaging, is exempt.
++    NSString *zFramework = corePath.stringByDeletingLastPathComponent;
++    NSDictionary *zInfo = [NSDictionary dictionaryWithContentsOfFile:[zFramework stringByAppendingPathComponent:@"Info.plist"]];
++    BOOL zInterpreter = [self.coreIdentifier isEqualToString:@"armsx2.libretro.framework"] &&
++                        [zInfo[@"ZARMSX2InterpreterABI"] isEqual:@1];
++    if ((([self.coreIdentifier isEqualToString:@"armsx2.libretro.framework"] && !zInterpreter) ||
+          [self.coreIdentifier isEqualToString:@"pcsx2.libretro.framework"] ||
+          [self.coreIdentifier isEqualToString:@"cemu.libretro.framework"] ||
+          [self.coreIdentifier isEqualToString:@"rpcs3.libretro.framework"]) && !pvjit_acquired()) {
+@@ -3627,6 +3632,18 @@ static bool thin_environment(unsigned cmd, void *data) {
+         return NO;
+     }
+ 
++    if (zInterpreter) {
++        typedef unsigned (*ZInterpreterABI)(void);
++        ZInterpreterABI abi = (ZInterpreterABI)dlsym(_dylibHandle, "z_armsx2_interpreter_abi");
++        if (!abi || abi() != 1) {
++            dlclose(_dylibHandle);
++            _dylibHandle = NULL;
++            if (error) *error = [NSError errorWithDomain:@"PVThinLibretroFrontend" code:405
++                userInfo:@{NSLocalizedDescriptionKey: @"Некорректная версия ядра PS2 без JIT."}];
++            return NO;
++        }
++    }
++
+     // Resolve required symbols
+     THIN_RESOLVE(_sym, _dylibHandle, retro_init);
+     THIN_RESOLVE(_sym, _dylibHandle, retro_deinit);
 diff --git a/PVLibrary/Sources/PVLibrary/DirectoryWatcher/ArchiveExtractor.swift b/PVLibrary/Sources/PVLibrary/DirectoryWatcher/ArchiveExtractor.swift
 index 0df3c76463a65ae9bf1df942902babc37511c24f..1633051b81d6ac6fd57150d8ee737976660e913c 100644
 --- a/PVLibrary/Sources/PVLibrary/DirectoryWatcher/ArchiveExtractor.swift
@@ -4272,10 +4330,10 @@ index 74260a5eaa08a331a3fb37dd343a41d9d82070d2..6fc18b5b22d5e0314116514760ce08ce
                  if let recents { self.recentlyPlayedModels = recents }
 diff --git a/PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift b/PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..76fc260e7d69ac97c2496382f75d2c539843a00f
+index 0000000000000000000000000000000000000000..d97e71b9f9d6afc99251ac580c007d795f984df9
 --- /dev/null
 +++ b/PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,483 @@
 +#if os(iOS)
 +import SwiftUI
 +import UIKit
@@ -4436,7 +4494,7 @@ index 0000000000000000000000000000000000000000..76fc260e7d69ac97c2496382f75d2c53
 +    /// One continuous position drives every case. No separate gesture-state
 +    /// reset and selected-index spring can fight over the same transform.
 +    private func carousel(width: CGFloat) -> some View {
-+        let stride = max(1, width * 0.46)
++        let stride = ZShelfMotion.stride(width: width)
 +        let center = selectedIndex
 +        let visibleCenter = Int(shelfPosition.rounded())
 +        let first = max(0, min(center, visibleCenter) - 6)
@@ -4450,13 +4508,10 @@ index 0000000000000000000000000000000000000000..76fc260e7d69ac97c2496382f75d2c53
 +                let game = item.game
 +                let position = CGFloat(index) - shelfPosition
 +                let distance = abs(position)
-+                let progress = min(1, distance)
-+                let scale = 1 - progress * 0.10
-+                // A nearly edge-on face, same direction on both sides.
-+                // No extra artificial spine or clipping frame to jump in/out.
-+                let angle = ZShelfMotion.angle(position: position)
++                let scale = ZShelfMotion.scale(position: position)
++                // Every cover remains upright and face-on, with a small clear gap.
 +                let shelfOffset = ZShelfMotion.offset(position: position, width: width)
-+                let hitWidth = max(width * 0.12, width * CGFloat(cos(angle * .pi / 180)))
++                let hitWidth = width
 +                ZStack {
 +                    Group {
 +                        if let game {
@@ -4466,7 +4521,6 @@ index 0000000000000000000000000000000000000000..76fc260e7d69ac97c2496382f75d2c53
 +                        }
 +                    }
 +                    .frame(width: width, height: width * 1.46)
-+                    .rotation3DEffect(.degrees(-angle), axis: (x: 0, y: 1, z: 0), perspective: 0.04)
 +                    .allowsHitTesting(false)
 +                    Color.clear
 +                        .frame(width: hitWidth, height: width * 1.46)
@@ -4474,8 +4528,8 @@ index 0000000000000000000000000000000000000000..76fc260e7d69ac97c2496382f75d2c53
 +                }
 +                .frame(width: hitWidth, height: width * 1.46)
 +                .scaleEffect(scale, anchor: .bottom)
-+                .brightness(-Double(min(0.12, distance * 0.03)))
-+                .opacity(max(0.81, 1 - Double(distance) * 0.025))
++                .brightness(-Double(min(0.06, distance * 0.025)))
++                .opacity(max(0.9, 1 - Double(distance) * 0.015))
 +                .offset(x: shelfOffset)
 +                .zIndex(10 - Double(distance))
 +                .onTapGesture {
@@ -4765,10 +4819,10 @@ index 0000000000000000000000000000000000000000..76fc260e7d69ac97c2496382f75d2c53
 +#endif
 diff --git a/PVUI/Sources/PVSwiftUI/Home/ZShelfMotion.swift b/PVUI/Sources/PVSwiftUI/Home/ZShelfMotion.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..bc9011134bb1b793ab213dbf8e2e1a37e60c9681
+index 0000000000000000000000000000000000000000..9c8dfdda2126c44334bc59402a30d6eb20bbd4c4
 --- /dev/null
 +++ b/PVUI/Sources/PVSwiftUI/Home/ZShelfMotion.swift
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,36 @@
 +import Foundation
 +
 +/// Pure geometry and gesture decisions, shared by Z's shelf and regression tests.
@@ -4792,14 +4846,17 @@ index 0000000000000000000000000000000000000000..bc9011134bb1b793ab213dbf8e2e1a37
 +        return Int(max(0, min(last, eased)).rounded())
 +    }
 +
-+    static func angle(position: CGFloat) -> Double {
-+        Double(min(1, abs(position))) * 80
++    static func scale(position: CGFloat) -> CGFloat {
++        1 - min(1, abs(position)) * 0.09
++    }
++
++    // Equal spacing and flat upright cases. The visual stride also drives drag.
++    static func stride(width: CGFloat) -> CGFloat {
++        max(1, width * 0.99)
 +    }
 +
 +    static func offset(position: CGFloat, width: CGFloat) -> CGFloat {
-+        let distance = abs(position)
-+        let value = width * (0.66 * min(1, distance) + 0.16 * max(0, distance - 1))
-+        return position < 0 ? -value : value
++        position * stride(width: width)
 +    }
 +}
 diff --git a/PVUI/Sources/PVSwiftUI/Home/ZTowerScene.swift b/PVUI/Sources/PVSwiftUI/Home/ZTowerScene.swift
@@ -5572,10 +5629,10 @@ index d779ac55b32eacadd2ec954a7937dd8fd13ee34c..55dccdb174e55a62642106fc4e055f3b
      }
  
 diff --git a/PVUI/Sources/PVUIBase/GameLaunching/GameLaunchingViewController.swift b/PVUI/Sources/PVUIBase/GameLaunching/GameLaunchingViewController.swift
-index 0f386e959536b45a0b95883287763198fa6f9df1..fc3548038b7b4c357180513d94cb1ccf98a6b731 100644
+index 0f386e959536b45a0b95883287763198fa6f9df1..55213bf76294ae1e4e7b4cbad8a4035aeecfb64a 100644
 --- a/PVUI/Sources/PVUIBase/GameLaunching/GameLaunchingViewController.swift
 +++ b/PVUI/Sources/PVUIBase/GameLaunching/GameLaunchingViewController.swift
-@@ -1112,9 +1112,30 @@ extension GameLaunchingViewController where Self: UIViewController {
+@@ -1112,9 +1112,37 @@ extension GameLaunchingViewController where Self: UIViewController {
                  ILOG("Using passed-in core: \(core.projectName)")
              }
  
@@ -5595,10 +5652,17 @@ index 0f386e959536b45a0b95883287763198fa6f9df1..fc3548038b7b4c357180513d94cb1ccf
 +                    selectedCore = automaticCore
 +                }
 +                if game.systemIdentifier == "com.provenance.ps2", !ZAutomaticLaunch.jitReady() {
-+                    displayAndLogError(withTitle: "Нужен JIT", message: "Включи JIT для Z через поддерживаемую отладку iOS и повтори запуск.", customActions: nil)
-+                    AppState.shared.emulationUIState.reset()
-+                    SceneCoordinator.shared.closeEmulator()
-+                    return
++                    // Re-resolve even for an old preferred core or save, so a JIT-only core
++                    // cannot accidentally bypass the interpreter build's selection.
++                    let choice = ZAutomaticLaunch.resolve(game)
++                    guard let safeCore = choice.core else {
++                        displayAndLogError(withTitle: "Запуск игры", message: choice.message ?? "Нет совместимого ядра.", customActions: nil)
++                        AppState.shared.emulationUIState.reset()
++                        SceneCoordinator.shared.closeEmulator()
++                        return
++                    }
++                    if selectedCore?.identifier != safeCore.identifier { selectedSaveState = nil }
++                    selectedCore = safeCore
 +                }
 +                if selectedSaveState == nil, let chosenCore = selectedCore {
 +                    selectedSaveState = ZAutomaticLaunch.latestLocalSave(for: game, coreID: chosenCore.identifier)
@@ -5609,7 +5673,7 @@ index 0f386e959536b45a0b95883287763198fa6f9df1..fc3548038b7b4c357180513d94cb1ccf
                  // Check if user preference allows skipping the UI
                  let shouldAskToLoadSave = Defaults[.askToAutoLoad]
                  let shouldAutoLoadSave = Defaults[.autoLoadSaves]
-@@ -1170,6 +1191,9 @@ extension GameLaunchingViewController where Self: UIViewController {
+@@ -1170,6 +1198,9 @@ extension GameLaunchingViewController where Self: UIViewController {
              // the core level is unaffected. The core uses its default fallback if JIT
              // is unavailable.
              switch jitRecommendation {
@@ -5621,10 +5685,10 @@ index 0f386e959536b45a0b95883287763198fa6f9df1..fc3548038b7b4c357180513d94cb1ccf
              case .showRequiredWarning, .showRecommendedPrompt, .showPerformanceNotice:
 diff --git a/PVUI/Sources/PVUIBase/GameLaunching/ZAutomaticLaunch.swift b/PVUI/Sources/PVUIBase/GameLaunching/ZAutomaticLaunch.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..702025833039770f402c85258907eaa26e3a3884
+index 0000000000000000000000000000000000000000..bf5a8a36b8f3f889cb16b898d5d20bcece08db7a
 --- /dev/null
 +++ b/PVUI/Sources/PVUIBase/GameLaunching/ZAutomaticLaunch.swift
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,81 @@
 +import Foundation
 +import PVRealm
 +import PVLibrary
@@ -5650,6 +5714,13 @@ index 0000000000000000000000000000000000000000..702025833039770f402c85258907eaa2
 +        #else
 +        return false
 +        #endif
++    }
++
++    /// Read only the metadata set by our verified build, without loading any core executable.
++    public static func interpreterCoreReady() -> Bool {
++        guard let framework = Bundle.main.privateFrameworksURL?.appendingPathComponent("armsx2.libretro.framework"),
++              let bundle = Bundle(url: framework) else { return false }
++        return (bundle.object(forInfoDictionaryKey: "ZARMSX2InterpreterABI") as? NSNumber)?.intValue == 1
 +    }
 +
 +    public static func latestLocalSave(for game: PVGame, coreID: String? = nil) -> PVSaveState? {
@@ -5683,7 +5754,8 @@ index 0000000000000000000000000000000000000000..702025833039770f402c85258907eaa2
 +            preferences: preferences,
 +            savedCoreIDs: recentCore.map { [$0] } ?? [],
 +            jitReady: system == "com.provenance.ps2" ? jitReady() : false,
-+            hasPS2BIOS: hasPS2BIOS
++            hasPS2BIOS: hasPS2BIOS,
++            interpreterCoreReady: interpreterCoreReady()
 +        )
 +        switch decision {
 +        case .launch(let id):
@@ -5700,10 +5772,10 @@ index 0000000000000000000000000000000000000000..702025833039770f402c85258907eaa2
 +}
 diff --git a/PVUI/Sources/PVUIBase/GameLaunching/ZAutomaticLaunchPolicy.swift b/PVUI/Sources/PVUIBase/GameLaunching/ZAutomaticLaunchPolicy.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..12eb868d61459b0e30860645373559c88319d3d3
+index 0000000000000000000000000000000000000000..9caab25d02a881086387504d5f6974084d5a5032
 --- /dev/null
 +++ b/PVUI/Sources/PVUIBase/GameLaunching/ZAutomaticLaunchPolicy.swift
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,42 @@
 +import Foundation
 +
 +/// Deterministic, testable policy for Z's one-tap PlayStation game launch.
@@ -5716,16 +5788,21 @@ index 0000000000000000000000000000000000000000..12eb868d61459b0e30860645373559c8
 +    }
 +
 +    public static func choose(system: String, available: [String], preferences: [String],
-+                              savedCoreIDs: [String], jitReady: Bool, hasPS2BIOS: Bool) -> Decision {
++                              savedCoreIDs: [String], jitReady: Bool, hasPS2BIOS: Bool, interpreterCoreReady: Bool = false) -> Decision {
 +        let supported: [String]
 +        switch system {
 +        case "com.provenance.ps2":
 +            let all = ["armsx2.libretro.framework", "pcsx2.libretro.framework", "play.libretro.framework"]
 +            guard all.contains(where: available.contains) else { return .unavailable }
-+            // These particular shipped binaries all require actual JIT on iPhone.
-+            guard jitReady else { return .jitRequired }
-+            supported = hasPS2BIOS ? all : ["play.libretro.framework"]
-+            if !hasPS2BIOS && !available.contains("play.libretro.framework") { return .biosRequired }
++            if !jitReady {
++                // Only our rebuilt interpreter-only framework is eligible. Never use the stock JIT cores.
++                guard interpreterCoreReady, available.contains(all[0]) else { return .jitRequired }
++                guard hasPS2BIOS else { return .biosRequired }
++                supported = [all[0]]
++            } else {
++                supported = hasPS2BIOS ? all : ["play.libretro.framework"]
++                if !hasPS2BIOS && !available.contains("play.libretro.framework") { return .biosRequired }
++            }
 +        case "com.provenance.psx":
 +            supported = jitReady
 +                ? ["pcsx.rearmed.libretro.framework", "mednafen.psx.libretro.framework", "mednafen.psx.hw.libretro.framework"]
@@ -21074,6 +21151,273 @@ index 0000000000000000000000000000000000000000..0f0ad36c83ae2090161a42962c3073e2
 +- На реальном устройстве после подписи: по одному собственному образу PS1 BIN/CUE и PS2 ISO/CHD; проверка архива ZIP/7z, повторного импорта, отсутствующего файла, свободного места, определения метаданных, обеих ориентаций, нажатия двух кнопок одновременно, аналоговых стиков, паузы/возврата, сохранений, звука, температурного режима и частоты кадров. Проверять разные игры, а не только меню.
 +
 +Статус: исходники изменены и проверены структурно, но Apple SDK-компиляция и реальный запуск ещё не выполнены.
+diff --git a/Scripts/z-emulator/armsx2-interpreter.patch.b64 b/Scripts/z-emulator/armsx2-interpreter.patch.b64
+new file mode 100644
+index 0000000000000000000000000000000000000000..82f928ff7cfd4ccecc9e8f5b9d57d744fa5324de
+--- /dev/null
++++ b/Scripts/z-emulator/armsx2-interpreter.patch.b64
+@@ -0,0 +1,205 @@
++ZGlmZiAtLWdpdCBhL0NNYWtlTGlzdHMudHh0IGIvQ01ha2VMaXN0cy50eHQKaW5kZXggMDQyMTFk
++YTI3OWYxNzg0YTBlZmE1NTgxNTQ4MGVmMGUxODdlZWQzZC4uZTJlMTU0ZTliZjllZDE3ODRmYTc4
++OGZjMjk1Yjc2YmQxOTVkYjFlZiAxMDA2NDQKLS0tIGEvQ01ha2VMaXN0cy50eHQKKysrIGIvQ01h
++a2VMaXN0cy50eHQKQEAgLTEyLDYgKzEyLDE0IEBAIGVuZGlmKCkKIAogIyBQcm9qZWN0IE5hbWUK
++IHByb2plY3QoUGNzeDIgQyBDWFgpCitvcHRpb24oWl9JTlRFUlBSRVRFUl9DT1JFICJCdWlsZCBa
++J3Mgc3RyaWN0bHkgaW50ZXJwcmV0ZXItb25seSBBcHBsZSBtb2JpbGUgY29yZSIgT0ZGKQoraWYo
++Wl9JTlRFUlBSRVRFUl9DT1JFKQorICAgIGlmKE5PVCBDTUFLRV9TWVNURU1fTkFNRSBTVFJFUVVB
++TCAiaU9TIikKKyAgICAgICAgbWVzc2FnZShGQVRBTF9FUlJPUiAiWiBpbnRlcnByZXRlciBjb3Jl
++IGN1cnJlbnRseSB0YXJnZXRzIGlQaG9uZU9TIG9ubHkiKQorICAgIGVuZGlmKCkKKyAgICBhZGRf
++Y29tcGlsZV9kZWZpbml0aW9ucyhaX0lOVEVSUFJFVEVSX0NPUkU9MSkKK2VuZGlmKCkKKwogCiAj
++IFZhcmlhYmxlIHRvIGNoZWNrIHRoYXQgcGVvcGxlIHVzZSB0aGUgZ29vZCBmaWxlCiBzZXQoVE9Q
++X0NNQUtFX1dBU19TT1VSQ0VEIFRSVUUpCmRpZmYgLS1naXQgYS9jb21tb24vRGFyd2luL0Rhcndp
++bk1pc2MuY3BwIGIvY29tbW9uL0Rhcndpbi9EYXJ3aW5NaXNjLmNwcAppbmRleCAwODU0YjgwNGUy
++NmFiZDIzM2Q5OTdjOGJkNWRiYzg3MWI3YmI1ODZkLi4yYzcxZDRhOTIwZTc1NDU5OTI2YTMzYmEw
++MDQ4MzgwMmYzNGQ2NTBiIDEwMDY0NAotLS0gYS9jb21tb24vRGFyd2luL0Rhcndpbk1pc2MuY3Bw
++CisrKyBiL2NvbW1vbi9EYXJ3aW4vRGFyd2luTWlzYy5jcHAKQEAgLTU4Myw3ICs1ODMsMTEgQEAg
++bmFtZXNwYWNlCiAKIGludCBEYXJ3aW5NaXNjOjppUFNYMl9DUkFTSF9ESUFHID0gMDsKIGludCBE
++YXJ3aW5NaXNjOjppUFNYMl9SRUNfRElBRyA9IDA7CisjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVS
++X0NPUkUpCitpbnQgRGFyd2luTWlzYzo6aVBTWDJfRk9SQ0VfRUVfSU5URVJQID0gMTsKKyNlbHNl
++CiBpbnQgRGFyd2luTWlzYzo6aVBTWDJfRk9SQ0VfRUVfSU5URVJQID0gMDsKKyNlbmRpZgogaW50
++IERhcndpbk1pc2M6OmlQU1gyX0ZPUkNFX0pJVF9WRVJJRlkgPSAwOwogaW50IERhcndpbk1pc2M6
++OmlQU1gyX0NBTExfVEdUX1g5ID0gMDsKIGludCBEYXJ3aW5NaXNjOjppUFNYMl9DUkFTSF9QQUNL
++ID0gMDsKQEAgLTgwOCw2ICs4MTIsOSBAQCB2b2lkIERhcndpbk1pc2M6OlRyeUphaWxicmVha0pJ
++VENoZWNraW4oKQogCiBib29sIERhcndpbk1pc2M6OklzSklUQXZhaWxhYmxlKCkKIHsKKyNpZiBk
++ZWZpbmVkKFpfSU5URVJQUkVURVJfQ09SRSkKKwlyZXR1cm4gZmFsc2U7CisjZW5kaWYKICNpZiBU
++QVJHRVRfT1NfU0lNVUxBVE9SCiAJcmV0dXJuIHRydWU7CiAjZWxpZiBUQVJHRVRfT1NfSVBIT05F
++CkBAIC0xMDM4LDYgKzEwNDUsOSBAQCBzdGF0aWMgdm9pZCBKSVQyNkRldGFjaCh2b2lkKQogCiB2
++b2lkKiBEYXJ3aW5NaXNjOjpNbWFwQ29kZUR1YWxNYXAoc2l6ZV90IHNpemUpCiB7CisjaWYgZGVm
++aW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisJcmV0dXJuIG51bGxwdHI7CisjZW5kaWYKICNpZiAh
++VEFSR0VUX09TX0lQSE9ORSB8fCBUQVJHRVRfT1NfU0lNVUxBVE9SCiAJLy8gW2ppdC10cmFuc3Bs
++YW50XSBDSS1vbmx5IHRlc3QgaG9vazogQVJNU1gyX0ZPUkNFX0RVQUxfTUFQPTEgb24gbWFjT1MK
++IAkvLyBidWlsZHMgdGhlIGlPUy1zdHlsZSB2bV9yZW1hcCBSVyBhbGlhcyAoZ19jb2RlX3J3X29m
++ZnNldCAhPSAwKSBpbnN0ZWFkCmRpZmYgLS1naXQgYS9wY3N4Mi1saWJyZXRyby9NYWluLmNwcCBi
++L3Bjc3gyLWxpYnJldHJvL01haW4uY3BwCmluZGV4IDU4MTExZGRmMjViZDFmMDdlYzg1MWVmMzEx
++YmFkNzcwZGRhMDJkNzguLmMxOTFlYTdjZGRlYTMzOWZjNjQ5YzMzNjU3N2YzNjZiYmYxNjFjNjQg
++MTAwNjQ0Ci0tLSBhL3Bjc3gyLWxpYnJldHJvL01haW4uY3BwCisrKyBiL3Bjc3gyLWxpYnJldHJv
++L01haW4uY3BwCkBAIC02OSw2ICs2OSwxMiBAQAogI2luY2x1ZGUgInBjc3gyL0FjaGlldmVtZW50
++cy5oIgogI2luY2x1ZGUgInBjc3gyL0NEVkQvQ0RWRGNvbW1vbi5oIgogI2luY2x1ZGUgInBjc3gy
++L0dTLmgiCisjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisjaWYgZGVmaW5lZChFTkFC
++TEVfVlVMS0FOKSB8fCBkZWZpbmVkKEVOQUJMRV9PUEVOR0wpCisjZXJyb3IgWiBpbnRlcnByZXRl
++ciBjb3JlIG11c3QgdXNlIGl0cyBoZWFkbGVzcyBNZXRhbCBwYXRoCisjZW5kaWYKKyNpbmNsdWRl
++ICJwY3N4Mi9HUy9SZW5kZXJlcnMvQ29tbW9uL1pJbnRlcnByZXRlckZyYW1lLmgiCisjZW5kaWYK
++ICNpZmRlZiBFTkFCTEVfVlVMS0FOCiAjaW5jbHVkZSAicGNzeDIvR1MvUmVuZGVyZXJzL1Z1bGth
++bi9HU0RldmljZVZLLmgiCiAjaW5jbHVkZSAicGNzeDIvR1MvUmVuZGVyZXJzL1Z1bGthbi9WS0xp
++YnJldHJvLmgiCkBAIC0xNzgyLDYgKzE3ODgsMTAgQEAgc3RhdGljIHZvaWQgT25Db250ZXh0RGVz
++dHJveSh2b2lkKQogLy8gbGlicmV0cm8gQVBJCiAvLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8v
++Ly8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLwogCisjaWYgZGVm
++aW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCitleHRlcm4gIkMiIF9fYXR0cmlidXRlX18oKHZpc2li
++aWxpdHkoImRlZmF1bHQiKSkpIHVuc2lnbmVkIHpfYXJtc3gyX2ludGVycHJldGVyX2FiaSh2b2lk
++KSB7IHJldHVybiAxOyB9CisjZW5kaWYKKwogUkVUUk9fQVBJIHVuc2lnbmVkIHJldHJvX2FwaV92
++ZXJzaW9uKHZvaWQpCiB7CiAJcmV0dXJuIFJFVFJPX0FQSV9WRVJTSU9OOwpAQCAtMTk4OSw2ICsx
++OTk5LDEwIEBAIFJFVFJPX0FQSSB2b2lkIHJldHJvX2dldF9zeXN0ZW1fYXZfaW5mbyhzdHJ1Y3Qg
++cmV0cm9fc3lzdGVtX2F2X2luZm8qIGluZm8pCiAJaW5mby0+Z2VvbWV0cnkuYmFzZV9oZWlnaHQg
++PSBMaWJyZXRyb0NvcmU6OmtGcmFtZUhlaWdodDsKIAlpbmZvLT5nZW9tZXRyeS5tYXhfd2lkdGgg
++PSBMaWJyZXRyb0NvcmU6OmtGcmFtZVdpZHRoOwogCWluZm8tPmdlb21ldHJ5Lm1heF9oZWlnaHQg
++PSBMaWJyZXRyb0NvcmU6OmtGcmFtZUhlaWdodDsKKyNpZiBkZWZpbmVkKFpfSU5URVJQUkVURVJf
++Q09SRSkKKyAgICBpbmZvLT5nZW9tZXRyeS5iYXNlX3dpZHRoID0gaW5mby0+Z2VvbWV0cnkubWF4
++X3dpZHRoID0gWkludGVycHJldGVyRnJhbWU6OndpZHRoOworICAgIGluZm8tPmdlb21ldHJ5LmJh
++c2VfaGVpZ2h0ID0gaW5mby0+Z2VvbWV0cnkubWF4X2hlaWdodCA9IFpJbnRlcnByZXRlckZyYW1l
++OjpoZWlnaHQ7CisjZW5kaWYKICNpZmRlZiBFTkFCTEVfVlVMS0FOCiAJaW5mby0+Z2VvbWV0cnku
++bWF4X3dpZHRoID0gVktMaWJyZXRybzo6a01heENhbnZhc1dpZHRoOwogCWluZm8tPmdlb21ldHJ5
++Lm1heF9oZWlnaHQgPSBWS0xpYnJldHJvOjprTWF4Q2FudmFzSGVpZ2h0OwpAQCAtMjAxMCw2ICsy
++MDI0LDkgQEAgUkVUUk9fQVBJIHZvaWQgcmV0cm9fcmVzZXQodm9pZCkKIAogUkVUUk9fQVBJIGJv
++b2wgcmV0cm9fbG9hZF9nYW1lKGNvbnN0IHN0cnVjdCByZXRyb19nYW1lX2luZm8qIGdhbWUpCiB7
++CisjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisgICAgWkludGVycHJldGVyRnJhbWU6
++OlJlc2V0KCk7CisjZW5kaWYKIAkvLyBUaGUgZnJvbnRlbmQgYXNrcyBmb3IgdGhlIHJhdGUgYWdh
++aW4gd2l0aCBlYWNoIGdhbWUuCiAJc19mcm9udGVuZF9mcHMgPSBzX2Fubm91bmNlZF9mcHMgPSBr
++SW5pdGlhbEZyYW1lUmF0ZTsKIApAQCAtMjI4NSw4ICsyMzAyLDEwIEBAIFJFVFJPX0FQSSBib29s
++IHJldHJvX2xvYWRfZ2FtZShjb25zdCBzdHJ1Y3QgcmV0cm9fZ2FtZV9pbmZvKiBnYW1lKQogCX0K
++IAllbHNlCiAJewotCQlsb2dfY2IoUkVUUk9fTE9HX0VSUk9SLAotCQkJIk5vIGhhcmR3YXJlIGNv
++bnRleHQgdGhpcyBjb3JlIGNhbiB1c2U7IGZhbGxpbmcgYmFjayB0byBOdWxsIEdTLiBOb3RoaW5n
++IHdpbGwgYmUgZHJhd24uXG4iKTsKKyNpZiAhZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisg
++ICAgICAgIGxvZ19jYihSRVRST19MT0dfRVJST1IsCisgICAgICAgICAgICAiTm8gaGFyZHdhcmUg
++Y29udGV4dCB0aGlzIGNvcmUgY2FuIHVzZTsgZmFsbGluZyBiYWNrIHRvIE51bGwgR1MuIE5vdGhp
++bmcgd2lsbCBiZSBkcmF3bi5cbiIpOworI2VuZGlmCiAJfQogCiAJaWYgKCFzb2Z0d2FyZSAmJiBn
++cmFudGVkICE9IHN0YXRpY19jYXN0PEdTUmVuZGVyZXJUeXBlPihyZW5kZXJlcl9zZXR0aW5nKSkK
++QEAgLTIzMDgsNiArMjMyNywxNCBAQCBSRVRST19BUEkgYm9vbCByZXRyb19sb2FkX2dhbWUoY29u
++c3Qgc3RydWN0IHJldHJvX2dhbWVfaW5mbyogZ2FtZSkKIAkJVk1NYW5hZ2VyOjpJbnRlcm5hbDo6
++TG9hZFN0YXJ0dXBTZXR0aW5ncygpOwogCX0KIAorI2lmIGRlZmluZWQoWl9JTlRFUlBSRVRFUl9D
++T1JFKQorICAgIHsKKyAgICAgICAgYXV0byBsb2NrID0gSG9zdDo6R2V0U2V0dGluZ3NMb2NrKCk7
++CisgICAgICAgIHNfYmFzZV9zZXR0aW5ncy0+U2V0SW50VmFsdWUoIkVtdUNvcmUvR1MiLCAiUmVu
++ZGVyZXIiLCBzdGF0aWNfY2FzdDxpbnQ+KEdTUmVuZGVyZXJUeXBlOjpNZXRhbCkpOworICAgICAg
++ICBzX2Jhc2Vfc2V0dGluZ3MtPlNldEZsb2F0VmFsdWUoIkVtdUNvcmUvR1MiLCAidXBzY2FsZV9t
++dWx0aXBsaWVyIiwgMS4wZik7CisgICAgICAgIFZNTWFuYWdlcjo6SW50ZXJuYWw6OkxvYWRTdGFy
++dHVwU2V0dGluZ3MoKTsKKyAgICB9CisjZW5kaWYKIAlTeXNNZW1vcnk6OlJlc2VydmVNZW1vcnko
++KTsKIAogCUxpYnJldHJvQ29yZTo6c19jcHVfdGhyZWFkID0gc3RkOjp0aHJlYWQoW3BhcmFtcyA9
++IHN0ZDo6bW92ZShwYXJhbXMpXSgpIG11dGFibGUgewpAQCAtMjMxOSw2ICsyMzQ2LDE1IEBAIFJF
++VFJPX0FQSSBib29sIHJldHJvX2xvYWRfZ2FtZShjb25zdCBzdHJ1Y3QgcmV0cm9fZ2FtZV9pbmZv
++KiBnYW1lKQogCXdoaWxlICghTGlicmV0cm9Db3JlOjpzX2NwdV90aHJlYWRfaW5pdGlhbGl6ZWQu
++bG9hZChzdGQ6Om1lbW9yeV9vcmRlcl9hY3F1aXJlKSkKIAkJc3RkOjp0aGlzX3RocmVhZDo6c2xl
++ZXBfZm9yKHN0ZDo6Y2hyb25vOjptaWxsaXNlY29uZHMoMSkpOwogCisjaWYgZGVmaW5lZChaX0lO
++VEVSUFJFVEVSX0NPUkUpCisgICAgaWYgKCFMaWJyZXRyb0NvcmU6OnNfdm1fdGhyZWFkX3J1bm5p
++bmcubG9hZChzdGQ6Om1lbW9yeV9vcmRlcl9hY3F1aXJlKSkKKyAgICB7CisgICAgICAgIGlmIChM
++aWJyZXRyb0NvcmU6OnNfY3B1X3RocmVhZC5qb2luYWJsZSgpKSBMaWJyZXRyb0NvcmU6OnNfY3B1
++X3RocmVhZC5qb2luKCk7CisgICAgICAgIExpYnJldHJvQ29yZTo6c19jcHVfdGhyZWFkX2luaXRp
++YWxpemVkLnN0b3JlKGZhbHNlLCBzdGQ6Om1lbW9yeV9vcmRlcl9yZWxlYXNlKTsKKyAgICAgICAg
++bG9nX2NiKFJFVFJPX0xPR19FUlJPUiwgIlogaW50ZXJwcmV0ZXIgQ1BVIGluaXRpYWxpemF0aW9u
++IGZhaWxlZC5cbiIpOworICAgICAgICByZXR1cm4gZmFsc2U7CisgICAgfQorI2VuZGlmCiAJcmV0
++dXJuIHRydWU7CiB9CiAKQEAgLTIzNjQsNiArMjQwMCw5IEBAIFJFVFJPX0FQSSB2b2lkIHJldHJv
++X3VubG9hZF9nYW1lKHZvaWQpCiAjZW5kaWYKIAlMaWJyZXRyb0NvcmU6OnNfY29udGV4dF9yZWFk
++eS5zdG9yZShmYWxzZSwgc3RkOjptZW1vcnlfb3JkZXJfcmVsZWFzZSk7CiAJTGlicmV0cm9Db3Jl
++OjpzX2NwdV90aHJlYWRfaW5pdGlhbGl6ZWQuc3RvcmUoZmFsc2UsIHN0ZDo6bWVtb3J5X29yZGVy
++X3JlbGVhc2UpOworI2lmIGRlZmluZWQoWl9JTlRFUlBSRVRFUl9DT1JFKQorICAgIFpJbnRlcnBy
++ZXRlckZyYW1lOjpSZXNldCgpOworI2VuZGlmCiB9CiAKIFJFVFJPX0FQSSB2b2lkIHJldHJvX3J1
++bih2b2lkKQpAQCAtMjU1MCw5ICsyNTg5LDE5IEBAIFJFVFJPX0FQSSB2b2lkIHJldHJvX3J1bih2
++b2lkKQogCX0KIAllbHNlCiAJewotCQkvLyBOdWxsLUdTIGZhbGxiYWNrOiBwbGFjZWhvbGRlciBz
++b2Z0d2FyZSBmcmFtZS4KLQkJdmlkZW9fY2IoTGlicmV0cm9Db3JlOjpzX2ZyYW1lX2J1ZmZlci5k
++YXRhKCksIExpYnJldHJvQ29yZTo6a0ZyYW1lV2lkdGgsCi0JCQlMaWJyZXRyb0NvcmU6OmtGcmFt
++ZUhlaWdodCwgTGlicmV0cm9Db3JlOjprRnJhbWVXaWR0aCAqIHNpemVvZih1MzIpKTsKKyNpZiBk
++ZWZpbmVkKFpfSU5URVJQUkVURVJfQ09SRSkKKyAgICAgICAgdW5zaWduZWQgdyA9IFpJbnRlcnBy
++ZXRlckZyYW1lOjp3aWR0aCwgaCA9IFpJbnRlcnByZXRlckZyYW1lOjpoZWlnaHQ7CisgICAgICAg
++IHN0ZDo6dmVjdG9yPHUzMj4gcGl4ZWxzOworICAgICAgICBpZiAoWkludGVycHJldGVyRnJhbWU6
++OlRha2UodywgaCwgcGl4ZWxzKSkgeworICAgICAgICAgICAgdmlkZW9fY2IocGl4ZWxzLmRhdGEo
++KSwgdywgaCwgdyAqIHNpemVvZih1MzIpKTsKKyAgICAgICAgfSBlbHNlIHsKKyAgICAgICAgICAg
++IHZpZGVvX2NiKG51bGxwdHIsIHcsIGgsIDApOworICAgICAgICB9CisjZWxzZQorICAgICAgICAv
++LyBOdWxsLUdTIGZhbGxiYWNrOiBwbGFjZWhvbGRlciBzb2Z0d2FyZSBmcmFtZS4KKyAgICAgICAg
++dmlkZW9fY2IoTGlicmV0cm9Db3JlOjpzX2ZyYW1lX2J1ZmZlci5kYXRhKCksIExpYnJldHJvQ29y
++ZTo6a0ZyYW1lV2lkdGgsCisgICAgICAgICAgICAgICAgIExpYnJldHJvQ29yZTo6a0ZyYW1lSGVp
++Z2h0LCBMaWJyZXRyb0NvcmU6OmtGcmFtZVdpZHRoICogc2l6ZW9mKHUzMikpOworI2VuZGlmCiAJ
++fQogCiAJLy8gUEFML05UU0M6IHJldHJvX2dldF9zeXN0ZW1fYXZfaW5mbyBydW5zIGJlZm9yZSB0
++aGUgVk0gYm9vdHMsIHNvIHRoZQpkaWZmIC0tZ2l0IGEvcGNzeDIvR1MvUmVuZGVyZXJzL0NvbW1v
++bi9HU1JlbmRlcmVyLmNwcCBiL3Bjc3gyL0dTL1JlbmRlcmVycy9Db21tb24vR1NSZW5kZXJlci5j
++cHAKaW5kZXggZjQyMjY1YjlkOTk2ZjYyYTY2NzAyNzQwMGU2YmNlNDU4NjU0NDEwMi4uZWMwNjVk
++MjA0ZTVhMmNkZmI2OTA1YWI2ZDgzM2NjNTVkODQwYzNkNyAxMDA2NDQKLS0tIGEvcGNzeDIvR1Mv
++UmVuZGVyZXJzL0NvbW1vbi9HU1JlbmRlcmVyLmNwcAorKysgYi9wY3N4Mi9HUy9SZW5kZXJlcnMv
++Q29tbW9uL0dTUmVuZGVyZXIuY3BwCkBAIC00LDYgKzQsOSBAQAogI2luY2x1ZGUgIkltR3VpL0Z1
++bGxzY3JlZW5VSS5oIgogI2luY2x1ZGUgIkltR3VpL0ltR3VpTWFuYWdlci5oIgogI2luY2x1ZGUg
++IkdTL1JlbmRlcmVycy9Db21tb24vR1NSZW5kZXJlci5oIgorI2lmIGRlZmluZWQoWl9JTlRFUlBS
++RVRFUl9DT1JFKQorI2luY2x1ZGUgIkdTL1JlbmRlcmVycy9Db21tb24vWkludGVycHJldGVyRnJh
++bWUuaCIKKyNlbmRpZgogI2luY2x1ZGUgIkdTL1JlbmRlcmVycy9Db21tb24vR1NGaWVsZFNoaWZ0
++UG9saWN5LmgiCiAjaW5jbHVkZSAiR1MvUmVuZGVyZXJzL0NvbW1vbi9HU0ludGVybGFjZU1vZGVQ
++b2xpY3kuaCIKICNpbmNsdWRlICJHUy9SZW5kZXJlcnMvQ29tbW9uL0dTUHJlc2VudGF0aW9uUG9s
++aWN5LmgiCkBAIC0xNDQyLDYgKzE0NDUsMTkgQEAgdm9pZCBHU1JlbmRlcmVyOjpWU3luYyh1MzIg
++ZmllbGQsIGJvb2wgcmVnaXN0ZXJzX3dyaXR0ZW4sIGJvb2wgaWRsZV9mcmFtZSkKIAlpZiAobV9z
++aG93X2F0X3ZzeW5jKQogCQlTaG93RmllbGQoKm1fc2hvd19hdF92c3luYyk7CiAKKyNpZiBkZWZp
++bmVkKFpfSU5URVJQUkVURVJfQ09SRSkKKyAgICBpZiAoZ19nc19kZXZpY2UgJiYgZ19nc19kZXZp
++Y2UtPkdldFJlbmRlckFQSSgpID09IFJlbmRlckFQSTo6TWV0YWwgJiYKKyAgICAgICAgZ19nc19k
++ZXZpY2UtPkdldFdpbmRvd0luZm8oKS50eXBlID09IFdpbmRvd0luZm86OlR5cGU6OlN1cmZhY2Vs
++ZXNzICYmCisgICAgICAgIGdfZ3NfZGV2aWNlLT5HZXRDdXJyZW50KCkpCisgICAgeworICAgICAg
++ICB1MzIgdyA9IDAsIGggPSAwOworICAgICAgICBzdGQ6OnZlY3Rvcjx1MzI+IHJnYmE7CisgICAg
++ICAgIGlmIChTYXZlU25hcHNob3RUb01lbW9yeShaSW50ZXJwcmV0ZXJGcmFtZTo6d2lkdGgsIFpJ
++bnRlcnByZXRlckZyYW1lOjpoZWlnaHQsCisgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
++ICB0cnVlLCBmYWxzZSwgJncsICZoLCAmcmdiYSkpCisgICAgICAgICAgICBaSW50ZXJwcmV0ZXJG
++cmFtZTo6UHVibGlzaCh3LCBoLCBzdGQ6Om1vdmUocmdiYSkpOworICAgIH0KKyNlbmRpZgorCiAJ
++bV9sYXN0X2RyYXdfbiA9IHNfbjsKIAltX2xhc3RfdHJhbnNmZXJfbiA9IHNfdHJhbnNmZXJfbjsK
++IApkaWZmIC0tZ2l0IGEvcGNzeDIvR1MvUmVuZGVyZXJzL0NvbW1vbi9aSW50ZXJwcmV0ZXJGcmFt
++ZS5oIGIvcGNzeDIvR1MvUmVuZGVyZXJzL0NvbW1vbi9aSW50ZXJwcmV0ZXJGcmFtZS5oCm5ldyBm
++aWxlIG1vZGUgMTAwNjQ0CmluZGV4IDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw
++MDAwMDAuLjBmYmNhZWViNGZiYzkxOTU1MDcxNmZlYTRlNjY5OTQ5ZDdlOWRmOTMKLS0tIC9kZXYv
++bnVsbAorKysgYi9wY3N4Mi9HUy9SZW5kZXJlcnMvQ29tbW9uL1pJbnRlcnByZXRlckZyYW1lLmgK
++QEAgLTAsMCArMSwzMCBAQAorLy8gU1BEWC1MaWNlbnNlLUlkZW50aWZpZXI6IEdQTC0zLjAtb3It
++bGF0ZXIKKyNwcmFnbWEgb25jZQorI2luY2x1ZGUgPGNzdGRpbnQ+CisjaW5jbHVkZSA8Y3N0ZGRl
++Zj4KKyNpbmNsdWRlIDxtdXRleD4KKyNpbmNsdWRlIDx2ZWN0b3I+CisjaW5jbHVkZSA8dXRpbGl0
++eT4KK25hbWVzcGFjZSBaSW50ZXJwcmV0ZXJGcmFtZSB7Citjb25zdGV4cHIgdW5zaWduZWQgd2lk
++dGggPSA2NDAsIGhlaWdodCA9IDQ4MDsKK2lubGluZSBzdGQ6Om11dGV4IG11dGV4OworaW5saW5l
++IHN0ZDo6dmVjdG9yPHVpbnQzMl90PiBsYXRlc3Q7CitpbmxpbmUgdW5zaWduZWQgZnJhbWVfd2lk
++dGggPSAwLCBmcmFtZV9oZWlnaHQgPSAwOworaW5saW5lIHZvaWQgUHVibGlzaCh1bnNpZ25lZCB3
++LCB1bnNpZ25lZCBoLCBzdGQ6OnZlY3Rvcjx1aW50MzJfdD4gcmdiYSkgeworICAgIGlmICghdyB8
++fCAhaCB8fCB3ID4gd2lkdGggfHwgaCA+IGhlaWdodCB8fCByZ2JhLnNpemUoKSAhPSBzdGQ6OnNp
++emVfdCh3KSpoKSByZXR1cm47CisgICAgLy8gUkdCQTggaXMgMHhBQUJCR0dSUiBvbiBsaXR0bGUt
++ZW5kaWFuIEFwcGxlIFNpbGljb24uIExpYnJldHJvIFhSR0I4ODg4IGlzIDB4MDBSUkdHQkIuCisg
++ICAgZm9yIChhdXRvJiBwIDogcmdiYSkgcCA9IChwICYgMHgwMDAwZmYwMHUpIHwgKChwICYgMHhm
++ZnUpIDw8IDE2KSB8ICgocCA+PiAxNikgJiAweGZmdSk7CisgICAgc3RkOjpsb2NrX2d1YXJkIGxv
++Y2sobXV0ZXgpOworICAgIGxhdGVzdCA9IHN0ZDo6bW92ZShyZ2JhKTsKKyAgICBmcmFtZV93aWR0
++aCA9IHc7IGZyYW1lX2hlaWdodCA9IGg7Cit9CitpbmxpbmUgYm9vbCBUYWtlKHVuc2lnbmVkJiB3
++LCB1bnNpZ25lZCYgaCwgc3RkOjp2ZWN0b3I8dWludDMyX3Q+JiBwaXhlbHMpIHsKKyAgICBzdGQ6
++OmxvY2tfZ3VhcmQgbG9jayhtdXRleCk7CisgICAgaWYgKGxhdGVzdC5lbXB0eSgpKSByZXR1cm4g
++ZmFsc2U7CisgICAgdyA9IGZyYW1lX3dpZHRoOyBoID0gZnJhbWVfaGVpZ2h0OworICAgIHBpeGVs
++cy5zd2FwKGxhdGVzdCk7CisgICAgbGF0ZXN0LmNsZWFyKCk7CisgICAgcmV0dXJuIHRydWU7Cit9
++CitpbmxpbmUgdm9pZCBSZXNldCgpIHsgc3RkOjpsb2NrX2d1YXJkIGxvY2sobXV0ZXgpOyBsYXRl
++c3QuY2xlYXIoKTsgZnJhbWVfd2lkdGggPSBmcmFtZV9oZWlnaHQgPSAwOyB9Cit9CmRpZmYgLS1n
++aXQgYS9wY3N4Mi9HUy9SZW5kZXJlcnMvTWV0YWwvR1NEZXZpY2VNVEwubW0gYi9wY3N4Mi9HUy9S
++ZW5kZXJlcnMvTWV0YWwvR1NEZXZpY2VNVEwubW0KaW5kZXggYjRmODY3Y2I4OTZhNDBhMjNhZGQ1
++MjU0YzY4Zjk4ZDAzNDEyZjQ4Yy4uNjk5ZDJjNmU2MWZiN2U2OWVmMTIyODk4YTQ5NjZiN2U5ZDYz
++OTdjNyAxMDA2NDQKLS0tIGEvcGNzeDIvR1MvUmVuZGVyZXJzL01ldGFsL0dTRGV2aWNlTVRMLm1t
++CisrKyBiL3Bjc3gyL0dTL1JlbmRlcmVycy9NZXRhbC9HU0RldmljZU1UTC5tbQpAQCAtMTM2MCwx
++MCArMTM2MCwxMyBAQCBib29sIEdTRGV2aWNlTVRMOjpDcmVhdGUoR1NWU3luY01vZGUgdnN5bmNf
++bW9kZSwgYm9vbCBhbGxvd19wcmVzZW50X3Rocm90dGxlKQogCQlpZiAoIUFjcXVpcmVXaW5kb3co
++dHJ1ZSkpCiAJCQlyZXR1cm4gZmFsc2U7CiAKLQkJT25NYWluVGhyZWFkKFt0aGlzXQotCQl7Ci0J
++CQlBdHRhY2hTdXJmYWNlT25NYWluVGhyZWFkKCk7Ci0JCX0pOworI2lmIGRlZmluZWQoWl9JTlRF
++UlBSRVRFUl9DT1JFKQorICAgICAgICBpZiAobV93aW5kb3dfaW5mby50eXBlICE9IFdpbmRvd0lu
++Zm86OlR5cGU6OlN1cmZhY2VsZXNzKQorI2VuZGlmCisgICAgICAgIE9uTWFpblRocmVhZChbdGhp
++c10KKyAgICAgICAgeworICAgICAgICAgICAgQXR0YWNoU3VyZmFjZU9uTWFpblRocmVhZCgpOwor
++ICAgICAgICB9KTsKIAogCQkvLyBNZXRhbCBkb2VzIG5vdCBzdXBwb3J0IG1haWxib3guCiAJCW1f
++dnN5bmNfbW9kZSA9IChtX3ZzeW5jX21vZGUgPT0gR1NWU3luY01vZGU6Ok1haWxib3gpID8gR1NW
++U3luY01vZGU6OkZJRk8gOiBtX3ZzeW5jX21vZGU7CkBAIC0xMzc2LDcgKzEzNzksNyBAQCBib29s
++IEdTRGV2aWNlTVRMOjpDcmVhdGUoR1NWU3luY01vZGUgdnN5bmNfbW9kZSwgYm9vbCBhbGxvd19w
++cmVzZW50X3Rocm90dGxlKQogCQlyZXR1cm4gZmFsc2U7CiAJfQogCi0JTVRMUGl4ZWxGb3JtYXQg
++bGF5ZXJfcHhfZm10ID0gW21fbGF5ZXIgcGl4ZWxGb3JtYXRdOworCU1UTFBpeGVsRm9ybWF0IGxh
++eWVyX3B4X2ZtdCA9IG1fbGF5ZXIgPyBbbV9sYXllciBwaXhlbEZvcm1hdF0gOiBNVExQaXhlbEZv
++cm1hdEJHUkE4VW5vcm07CiAKIAltX2ZlYXR1cmVzLmJyb2tlbl9wb2ludF9zYW1wbGVyID0gZmFs
++c2U7CiAJbV9mZWF0dXJlcy52c19leHBhbmQgPSAhR1NDb25maWcuRGlzYWJsZVZlcnRleFNoYWRl
++ckV4cGFuZDsKZGlmZiAtLWdpdCBhL3Bjc3gyL01lbW9yeS5jcHAgYi9wY3N4Mi9NZW1vcnkuY3Bw
++CmluZGV4IDA2NGFiM2UzNmMzODE0M2U4YzEyMDM5ZjM1YzM4OTc4NWYyMGJhYWQuLmQ3ODk0ZWM4
++MTI5ZTA0NGQxZjRhODgwZTVmYzRjM2QzM2IyNjM5ODUgMTAwNjQ0Ci0tLSBhL3Bjc3gyL01lbW9y
++eS5jcHAKKysrIGIvcGNzeDIvTWVtb3J5LmNwcApAQCAtMTQ5LDYgKzE0OSw5IEBAIGJvb2wgU3lz
++TWVtb3J5OjpBbGxvY2F0ZU1lbW9yeU1hcCgpCiAJLy8gSW4gZm9yY2VkLWludGVycHJldGVyIG1v
++ZGUgKEpJVCB1bmF2YWlsYWJsZS9leHBpcmVkKSwgc2tpcCBleGVjdXRhYmxlIGNvZGUKIAkvLyBh
++bGxvY2F0aW9uIGVudGlyZWx5LiBUaGUgaW50ZXJwcmV0ZXIgZG9lcyBub3QgZ2VuZXJhdGUgbmF0
++aXZlIGNvZGUsIGFuZAogCS8vIGludENwdTo6UmVzZXJ2ZSgpIG5ldmVyIHRvdWNoZXMgc19jb2Rl
++X21lbW9yeS4KKwkjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisJRGFyd2luTWlzYzo6
++aVBTWDJfRk9SQ0VfRUVfSU5URVJQID0gMTsKKwkjZW5kaWYKIAlpZiAoIURhcndpbk1pc2M6OmlQ
++U1gyX0ZPUkNFX0VFX0lOVEVSUCkKIAl7CiAJCXNfY29kZV9tZW1vcnkgPSBzdGF0aWNfY2FzdDx1
++OCo+KERhcndpbk1pc2M6Ok1tYXBDb2RlRHVhbE1hcChIb3N0TWVtb3J5TWFwOjpDb2RlU2l6ZSkp
++Owo=
+diff --git a/Scripts/z-emulator/build_armsx2_interpreter.sh b/Scripts/z-emulator/build_armsx2_interpreter.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..89a8e4bb35fa6ccead49c3278f4e70aa2e5352fb
+--- /dev/null
++++ b/Scripts/z-emulator/build_armsx2_interpreter.sh
+@@ -0,0 +1,50 @@
++#!/bin/bash
++# Build exactly the public upstream revision used by the existing Z resources.
++set -euo pipefail
++here="$(cd "$(dirname "$0")" && pwd)"
++out="$(mkdir -p "$1"; cd "$1"; pwd)"
++rev=6982e723fe03c67f5101561c87029e216cc48db7
++repo="$out/source"
++if [ ! -d "$repo/.git" ]; then
++    git init "$repo"
++    git -C "$repo" remote add origin https://github.com/ARMSX2/ARMSX2.git
++    git -C "$repo" fetch --depth=1 origin "$rev"
++    git -C "$repo" checkout --detach FETCH_HEAD
++fi
++test "$(git -C "$repo" rev-parse HEAD)" = "$rev"
++git -C "$repo" submodule update --init --recursive --depth 1
++patch="$out/armsx2-interpreter.patch"
++base64 -D -i "$here/armsx2-interpreter.patch.b64" -o "$patch"
++if git -C "$repo" apply --check "$patch"; then
++    git -C "$repo" apply "$patch"
++else
++    git -C "$repo" apply --reverse --check "$patch"
++fi
++test "$(uname -s)" = Darwin
++test "$(uname -m)" = arm64
++cd "$repo"
++if [ ! -d "$repo/.deps/include/SDL3" ]; then
++    APPLE_PLATFORM=ios APPLE_DEPLOYMENT_TARGET=17.4 \
++        ./.github/workflows/scripts/macos/build-dependencies-embedded.sh "$repo/.deps"
++fi
++cmake -S . -B "$out/build" -G Ninja \
++    -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS \
++    -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
++    -DCMAKE_SYSTEM_PROCESSOR=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.4 \
++    -DCMAKE_PREFIX_PATH="$repo/.deps" -DCMAKE_FIND_ROOT_PATH="$repo/.deps" \
++    -DENABLE_LIBRETRO=ON -DENABLE_QT_UI=OFF -DENABLE_SDL_FRONTEND=OFF \
++    -DENABLE_GSRUNNER=OFF -DENABLE_TESTS=OFF -DENABLE_RECOMPILER_TEST_HOOKS=OFF \
++    -DENABLE_SETCAP=OFF -DUSE_BACKTRACE=OFF -DUSE_VULKAN=OFF \
++    -DUSE_OPENGL=OFF -DX11_API=OFF -DWAYLAND_API=OFF \
++    -DDISABLE_ADVANCE_SIMD=TRUE -DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON \
++    -DCMAKE_MACOSX_BUNDLE=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
++    -DZ_INTERPRETER_CORE=ON
++cmake --build "$out/build" --target armsx2_libretro --parallel 6
++dylib="$out/build/pcsx2-libretro/armsx2_libretro.dylib"
++test -s "$dylib"
++xcrun nm -gU "$dylib" > "$out/exported-symbols.txt"
++grep -q '_z_armsx2_interpreter_abi$' "$out/exported-symbols.txt"
++grep -q '_retro_load_game$' "$out/exported-symbols.txt"
++xcrun vtool -show-build "$dylib" | grep -E 'platform +IOS$'
++cp "$dylib" "$out/armsx2_libretro.dylib"
++xcrun install_name_tool -id @rpath/armsx2.libretro.framework/armsx2.libretro "$out/armsx2_libretro.dylib"
 diff --git a/Scripts/z-emulator/generate_controller_skin.py b/Scripts/z-emulator/generate_controller_skin.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..a98c7a92654366394352ae4c8022c893af41138e
@@ -21539,12 +21883,35 @@ index 0000000000000000000000000000000000000000..a2a0737a18d2c899b3bd8e4d454e1e58
 +
 +if __name__ == "__main__":
 +    unittest.main()
+diff --git a/Scripts/z-emulator/test_interpreter_source.py b/Scripts/z-emulator/test_interpreter_source.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..09b9ea63bcbf800a56247eb3782be9a9ca83023b
+--- /dev/null
++++ b/Scripts/z-emulator/test_interpreter_source.py
+@@ -0,0 +1,17 @@
++"""Contracts for the new explicit interpreter-only core. A real iPhone test is separate."""
++import pathlib, unittest, base64
++ROOT=pathlib.Path(__file__).resolve().parents[2]
++class InterpreterSourceTests(unittest.TestCase):
++    def test_no_jit_mode_is_not_only_a_frontend_gate(self):
++        p=base64.b64decode((ROOT/"Scripts/z-emulator/armsx2-interpreter.patch.b64").read_bytes()).decode()
++        self.assertIn("iPSX2_FORCE_EE_INTERP = 1",p)
++        self.assertIn("ZInterpreterFrame::Publish",p)
++        self.assertIn("ZInterpreterFrame::Take",p)
++        self.assertIn("GSRendererType::Metal",p)
++        self.assertIn("z_armsx2_interpreter_abi",p)
++        frontend=(ROOT/"PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroFrontend.mm").read_text()
++        self.assertIn("ZARMSX2InterpreterABI",frontend)
++        self.assertIn("&& !zInterpreter",frontend)
++        self.assertIn("&& !pvjit_acquired()",frontend)
++        self.assertIn('dlsym(_dylibHandle, "z_armsx2_interpreter_abi")',frontend)
++if __name__=="__main__": unittest.main()
 diff --git a/Scripts/z-emulator/test_launch_policy.py b/Scripts/z-emulator/test_launch_policy.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..b0061dc0c1c1ec92e1a0d007020fb4ea2633b503
+index 0000000000000000000000000000000000000000..d936577e93b0c7544b74ee8c8bf2e3489bf2e6ba
 --- /dev/null
 +++ b/Scripts/z-emulator/test_launch_policy.py
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,47 @@
 +"""Verify the production one-tap selector and the two launch entry points."""
 +import pathlib, shutil, subprocess, tempfile, unittest
 +ROOT=pathlib.Path(__file__).resolve().parents[2]
@@ -21575,6 +21942,9 @@ index 0000000000000000000000000000000000000000..b0061dc0c1c1ec92e1a0d007020fb4ea
 +    ZAutomaticLaunchPolicy.choose(system: system, available: cores, preferences: prefs, savedCoreIDs: saves, jitReady: jit, hasPS2BIOS: bios)
 +}
 +precondition(choose(p,[a,l,h],false,false) == .jitRequired)
++precondition(ZAutomaticLaunchPolicy.choose(system: p, available: [a,l,h], preferences: [l], savedCoreIDs: [h], jitReady: false, hasPS2BIOS: true, interpreterCoreReady: true) == .launch(a))
++precondition(ZAutomaticLaunchPolicy.choose(system: p, available: [a,l,h], preferences: [], savedCoreIDs: [], jitReady: false, hasPS2BIOS: false, interpreterCoreReady: true) == .biosRequired)
++precondition(ZAutomaticLaunchPolicy.choose(system: p, available: [l,h], preferences: [], savedCoreIDs: [], jitReady: false, hasPS2BIOS: true, interpreterCoreReady: true) == .jitRequired)
 +precondition(choose(p,[a,l,h],true,false,[a]) == .launch(h))
 +precondition(choose(p,[a,l,h],true,true) == .launch(a))
 +precondition(choose(p,[a,l,h],true,true,[],[l]) == .launch(l))
@@ -21591,10 +21961,10 @@ index 0000000000000000000000000000000000000000..b0061dc0c1c1ec92e1a0d007020fb4ea
 +if __name__=="__main__": unittest.main()
 diff --git a/Scripts/z-emulator/test_shelf_motion.py b/Scripts/z-emulator/test_shelf_motion.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..11851404a718a54c8146473d48e158c1e169bcdc
+index 0000000000000000000000000000000000000000..698c66fc13aed65faaedfcf8aabaf4dea7b0c113
 --- /dev/null
 +++ b/Scripts/z-emulator/test_shelf_motion.py
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,52 @@
 +"""Regression checks for Z's shelf, archive retry, and real installed-path metadata."""
 +import pathlib, shutil, subprocess, tempfile, unittest
 +ROOT=pathlib.Path(__file__).resolve().parents[2]
@@ -21617,12 +21987,19 @@ index 0000000000000000000000000000000000000000..11851404a718a54c8146473d48e158c1
 +        with tempfile.TemporaryDirectory() as d:
 +            d=pathlib.Path(d)
 +            src=MOTION.read_text()+"""
-+precondition(ZShelfMotion.angle(position: 0) == 0)
-+precondition(ZShelfMotion.angle(position: -1) == 80)
-+precondition(ZShelfMotion.angle(position: 1) == 80)
++precondition(ZShelfMotion.scale(position: 0) == 1)
++precondition(abs(ZShelfMotion.scale(position: -1) - 0.91) < 0.0001)
++precondition(abs(ZShelfMotion.scale(position: 1) - 0.91) < 0.0001)
++precondition(abs(ZShelfMotion.stride(width: 100) - 99) < 0.0001)
++for i in 0...100 {
++    let d = CGFloat(i)/100
++    let leftHalf = 50 * ZShelfMotion.scale(position: d)
++    let rightHalf = 50 * ZShelfMotion.scale(position: d - 1)
++    precondition(ZShelfMotion.stride(width: 100) > leftHalf + rightHalf)
++}
 +precondition(ZShelfMotion.offset(position: 0, width: 100) == 0)
-+precondition(ZShelfMotion.offset(position: -1, width: 100) == -66)
-+precondition(ZShelfMotion.offset(position: 1, width: 100) == 66)
++precondition(ZShelfMotion.offset(position: -1, width: 100) == -99)
++precondition(ZShelfMotion.offset(position: 1, width: 100) == 99)
 +precondition(ZShelfMotion.drag(origin: 2, translation: -50, stride: 50, count: 8) == 3)
 +precondition(ZShelfMotion.drag(origin: 2, translation: 50, stride: 50, count: 8) == 1)
 +precondition(ZShelfMotion.drag(origin: 0, translation: 1000, stride: 50, count: 8) == -0.30)
@@ -21737,7 +22114,7 @@ index 0000000000000000000000000000000000000000..f555a458fbed11f1ee3d8fd42c987f7d
 +    unittest.main()
 diff --git a/Scripts/z-emulator/validate_source.py b/Scripts/z-emulator/validate_source.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c93e662923a0fa77f8879b6da1a68da18bd8ec34
+index 0000000000000000000000000000000000000000..9dc42a11d313db074f7f2395f128c750548ca50d
 --- /dev/null
 +++ b/Scripts/z-emulator/validate_source.py
 @@ -0,0 +1,138 @@
@@ -21839,8 +22216,8 @@ index 0000000000000000000000000000000000000000..c93e662923a0fa77f8879b6da1a68da1
 +def check_shelf_and_default_skin():
 +    source=(ROOT/"PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift").read_text()
 +    motion=(ROOT/"PVUI/Sources/PVSwiftUI/Home/ZShelfMotion.swift").read_text()
-+    assert 'Double(min(1, abs(position))) * 80' in motion
-+    assert 'ZShelfMotion.angle(position: position)' in source
++    assert 'width * 0.99' in motion
++    assert 'ZShelfMotion.scale(position: position)' in source and '.rotation3DEffect' not in source
 +    assert 'ZCaseSpine' not in source
 +    assert 'Text("Z")' not in source
 +    assert '@GestureState' not in source
@@ -22183,3 +22560,22 @@ index 046a16d78b4e318b3e60ea26664e8387484a3f24..94a46b2166900beedaef8787cc94a0ea
          if catalyst.isEnabled { return [.catalyst] }
          return catalog.filter(\.isEnabled)
      }
+diff --git a/Tuist/ProjectDescriptionHelpers/LibretroCores.swift b/Tuist/ProjectDescriptionHelpers/LibretroCores.swift
+index 07503ce25654404976a2e2fa6e13bfa0c971976e..e5319345dfc3835294b81d137c867d94ef59926f 100644
+--- a/Tuist/ProjectDescriptionHelpers/LibretroCores.swift
++++ b/Tuist/ProjectDescriptionHelpers/LibretroCores.swift
+@@ -37,6 +37,14 @@ public enum LibretroCores {
+             script: #"""
+             set -euo pipefail
+             repo="${SRCROOT}/.."
++            if [ "\#(slug)" = "z" ] && [ -n "${Z_ARMSX2_CORE_PATH:-}" ]; then
++              test -f "$Z_ARMSX2_CORE_PATH"
++              modules="${repo}/CoresRetro/RetroArch/modules"
++              # The focus script downloads upstream stock cores; install the trusted local custom
++              # binary only at packaging time, after download and before signing its framework.
++              test -f "$modules/armsx2_libretro.dylib"
++              cp "$Z_ARMSX2_CORE_PATH" "$modules/armsx2_libretro.dylib"
++            fi
+             /bin/bash "${repo}/CoresRetro/RetroArch/scripts/make_frameworks_retroarch.sh" "${repo}/CoresRetro/RetroArch" "${DERIVED_FILE_DIR}/urls.txt"
+             # make_frameworks_retroarch.sh always adds cores.yml "local: true" cores; keep only the
+             # focused list. A framework is <name with _ as .>.framework (snes9x_libretro -> snes9x.libretro).
