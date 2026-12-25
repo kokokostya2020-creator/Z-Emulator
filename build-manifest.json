@@ -1,8 +1,9 @@
 {
   "base_commit": "698f7f906016e2613a43e0aa9d906c17a8fca2bc",
-  "patch_sha256": "29a868b8a17f2f7f77460cadf0decf60f87607485555c8cb32063ecfb6f3fdf9",
-  "design_revision": "v9-flat-upright-shelf",
-  "build_status": "v23: upright shelf with equal gap and 9% scale difference; experimental interpreter-only ARMSX2 source build, headless Metal readback, gated launch; requires own PS2 BIOS; iPhone build and runtime not verified",
+  "patch_sha256": "63df42bb399e4dc6521335d4a3e50dd3b1b7dc3ec8b04afd98f715e7e96d6a1a",
+  "design_revision": "v10-graphite-coverflow-profile",
+  "build_status": "v24: native 7z streaming, verified local BIOS recognition, optional startup movie, graphitic shelf, profile and real achievement receipts; CI and phone testing pending",
   "private_media_in_git": false,
-  "armsx2_source_commit": "6982e723fe03c67f5101561c87029e216cc48db7"
+  "armsx2_source_commit": "6982e723fe03c67f5101561c87029e216cc48db7",
+  "archive_source_commit": "68acf70c1fb6e490e45bbd0c29590945c29a069d"
 }
