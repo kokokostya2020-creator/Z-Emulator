@@ -20,7 +20,7 @@ workflows:
           GIT_LFS_SKIP_SMUDGE=1 git fetch --depth=1 origin 698f7f906016e2613a43e0aa9d906c17a8fca2bc
           GIT_LFS_SKIP_SMUDGE=1 git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = 698f7f906016e2613a43e0aa9d906c17a8fca2bc
-          echo 'c846322c6dfc9a35acb52f204edcbaf3b9e5c38855781e42edc386468c995936  ../Z-Emulator.patch' | shasum -a 256 -c -
+          echo '11450fdb6c2c2d4e1861d6878c99d116e12de575f98b3f5860f9cb02b7b9aff5  ../Z-Emulator.patch' | shasum -a 256 -c -
           git apply --check --whitespace=error-all ../Z-Emulator.patch
           git apply ../Z-Emulator.patch
           git diff --check
@@ -39,7 +39,7 @@ workflows:
           xcodebuild -showsdks; if ! xcrun -sdk iphoneos metal --version; then xcodebuild -downloadComponent MetalToolchain; fi; xcrun -sdk iphoneos metal --version
           df -h .
           python3 Scripts/z-emulator/validate_source.py
-          python3 -m unittest discover -s Scripts/z-emulator -p 'test_verify_ipa.py'
+          python3 -m unittest discover -s Scripts/z-emulator -p 'test_*.py'
           bash Scripts/lookup/fetch-lookup-databases.sh Scripts/lookup/databases.lock.json LookupDatabases
       - name: Generate Xcode workspace
         working_directory: source
@@ -72,7 +72,7 @@ workflows:
             EXCLUDED_ARCHS=x86_64 \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO AD_HOC_CODE_SIGNING_ALLOWED=YES \
             DEVELOPMENT_TEAM="" ORG_IDENTIFIER=org.z-emulator \
-            MARKETING_VERSION=0.1.0 CURRENT_PROJECT_VERSION="${BUILD_NUMBER:-1}" \
+            MARKETING_VERSION=0.1.1 CURRENT_PROJECT_VERSION="${BUILD_NUMBER:-1}" \
             SWIFT_PACKAGE_ALLOW_WRITING_TO_DIRECTORY="$PWD" \
             2>&1 | tee "$CM_BUILD_DIR/z-build.log"
       - name: Verify and package IPA

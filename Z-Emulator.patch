@@ -2741,11 +2741,306 @@ index 0000000000000000000000000000000000000000..f7f0beba155d5f4f4092d487e90349e5
 +	<string>862ca352-4607-4f8e-8c77-1248fa68ca3a</string>
 +</dict>
 +</plist>
+diff --git a/PVArchiving/Sources/PVArchiving/Backends/RarBackend.swift b/PVArchiving/Sources/PVArchiving/Backends/RarBackend.swift
+index d09932fdb1d74daf5cf22c3986d2b098cfb74301..c08de4951aede86d20fb4e09e4f8d4f21cd8fa79 100644
+--- a/PVArchiving/Sources/PVArchiving/Backends/RarBackend.swift
++++ b/PVArchiving/Sources/PVArchiving/Backends/RarBackend.swift
+@@ -29,24 +29,65 @@ public struct RarBackend: ArchiveExtractorBackend {
+                     try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+                     #if canImport(Unrar)
+                     let archive = try Archive(path: source.path)
++                    guard !archive.isVolume else {
++                        throw ArchiveError.extractionFailed("RAR multi-volume archives must be unpacked together first.")
++                    }
++                    guard !archive.isHeaderEncrypted else {
++                        throw ArchiveError.extractionFailed("The RAR archive is password protected.")
++                    }
+                     let entries = try archive.entries()
+-                    let total = entries.count
+-                    for (i, entry) in entries.enumerated() {
+-                        guard !entry.directory else { continue }
+-                        try autoreleasepool {
+-                            let sanitized = entry.fileName
+-                                .components(separatedBy: "/")
+-                                .filter { !$0.isEmpty && $0 != ".." && $0 != "." }
+-                                .joined(separator: "/")
+-                            guard !sanitized.isEmpty else { return }
+-                            let fullPath = destination.appendingPathComponent(sanitized)
+-                            guard fullPath.path.hasPrefix(destination.path) else { return }
+-                            try FileManager.default.createDirectory(at: fullPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+-                            let data = try archive.extract(entry)
+-                            try data.write(to: fullPath)
+-                            continuation.yield(fullPath)
++                    let files = entries.filter { !$0.directory }
++                    let total = max(files.count, 1)
++                    guard !files.isEmpty else { throw ArchiveError.extractionFailed("RAR archive has no files.") }
++                    for (i, entry) in files.enumerated() {
++                        guard !entry.encrypted else { throw ArchiveError.extractionFailed("The RAR archive is password protected.") }
++                        let normalized = entry.fileName.replacingOccurrences(of: "\\", with: "/")
++                        let parts = normalized.split(separator: "/").map(String.init)
++                        guard !normalized.hasPrefix("/"), !parts.isEmpty,
++                              !parts.contains(".."), !parts.contains("."),
++                              !(parts.first?.contains(":") ?? false) else {
++                            throw ArchiveError.extractionFailed("Unsafe RAR entry path.")
++                        }
++                        let fullPath = destination.appendingPathComponent(parts.joined(separator: "/"))
++                        guard fullPath.standardizedFileURL.path.hasPrefix(destination.standardizedFileURL.path + "/"),
++                              !FileManager.default.fileExists(atPath: fullPath.path) else {
++                            throw ArchiveError.extractionFailed("Unsafe or duplicate RAR entry path.")
++                        }
++                        try FileManager.default.createDirectory(at: fullPath.deletingLastPathComponent(), withIntermediateDirectories: true)
++                        guard FileManager.default.createFile(atPath: fullPath.path, contents: nil) else {
++                            throw ArchiveError.extractionFailed("Cannot create extracted file.")
++                        }
++                        let output = try FileHandle(forWritingTo: fullPath)
++                        var writeError: Error?
++                        var written: UInt64 = 0
++                        do {
++                            // Unrar.swift 0.6.0 exposes chunk callbacks. Its one-argument
++                            // extract method reserves the full uncompressed size in RAM.
++                            // Write each chunk immediately and verify the exact byte count.
++                            try archive.extract(entry, handler: { chunk, entryProgress in
++                                guard writeError == nil else { entryProgress.cancel(); return }
++                                do {
++                                    try autoreleasepool { try output.write(contentsOf: chunk) }
++                                    written += UInt64(chunk.count)
++                                    let fraction = Double(i) + entryProgress.fractionCompleted
++                                    progress(min(1, fraction / Double(total)))
++                                } catch {
++                                    writeError = error
++                                    entryProgress.cancel()
++                                }
++                            })
++                            if let writeError { throw writeError }
++                            guard written == entry.uncompressedSize else {
++                                throw ArchiveError.extractionFailed("RAR entry is incomplete: \(entry.fileName)")
++                            }
++                            try output.close()
++                        } catch {
++                            try? output.close()
++                            try? FileManager.default.removeItem(at: fullPath)
++                            throw writeError ?? error
+                         }
+-                        progress(Double(i + 1) / Double(max(total, 1)))
++                        continuation.yield(fullPath)
++                        progress(Double(i + 1) / Double(total))
+                     }
+                     #else
+                     throw ArchiveError.backendUnavailable("Unrar")
+diff --git a/PVArchiving/Sources/PVArchiving/Backends/SevenZipBackend.swift b/PVArchiving/Sources/PVArchiving/Backends/SevenZipBackend.swift
+index a5975ce36ef8a4c2e2116246f408eb9b6ff4c97d..c5348d61147e4cad8a57912a4bfa62c95fe0a9fb 100644
+--- a/PVArchiving/Sources/PVArchiving/Backends/SevenZipBackend.swift
++++ b/PVArchiving/Sources/PVArchiving/Backends/SevenZipBackend.swift
+@@ -44,6 +44,9 @@ public struct SevenZipBackend: ArchiveExtractorBackend, ArchiveListingBackend {
+                         do {
+                             try extractPLzma(from: source, to: destination, yield: { continuation.yield($0) }, progress: progress)
+                         } catch {
++                            // Do not retry a partially extracted multi-GB disc using
++                            // the in-memory backend in the Z iPhone app.
++                            if Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true { throw error }
+                             WLOG("PLzmaSDK failed: \(error.localizedDescription). Falling back to SWCompression.")
+                             try extractSWCompression(from: source, to: destination, yield: { continuation.yield($0) }, progress: progress)
+                         }
+@@ -77,28 +80,25 @@ public struct SevenZipBackend: ArchiveExtractorBackend, ArchiveListingBackend {
+                 throw ArchiveError.extractionFailed("7z archive is empty")
+             }
+ 
+-            // First pass: create directories
+-            for i in 0..<total {
+-                let item = try decoder.item(at: i)
+-                if item.isDir {
+-                    let dir = destination.appendingPathComponent(try item.path().description)
+-                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+-                }
+-            }
+-            // Second pass: extract files
++            // Create only validated parent paths for actual output files.
+             var extracted = 0
+             for i in 0..<total {
+                 let item = try decoder.item(at: i)
+                 guard !item.isDir else { continue }
+                 let name = try item.path().description
+                 // Zip-slip guard: strip `..`/`.` and reject escapes (mirrors RarBackend).
+-                let sanitized = name
+-                    .components(separatedBy: "/")
+-                    .filter { !$0.isEmpty && $0 != ".." && $0 != "." }
+-                    .joined(separator: "/")
+-                guard !sanitized.isEmpty else { continue }
+-                let fullPath = destination.appendingPathComponent(sanitized)
+-                guard fullPath.path.hasPrefix(destination.path) else { continue }
++                let normalized = name.replacingOccurrences(of: "\\", with: "/")
++                let parts = normalized.split(separator: "/").map(String.init)
++                guard !normalized.hasPrefix("/"), !parts.isEmpty,
++                      !parts.contains(".."), !parts.contains("."),
++                      !(parts.first?.contains(":") ?? false) else {
++                    throw ArchiveError.extractionFailed("Unsafe 7z entry path.")
++                }
++                let fullPath = destination.appendingPathComponent(parts.joined(separator: "/"))
++                guard fullPath.standardizedFileURL.path.hasPrefix(destination.standardizedFileURL.path + "/"),
++                      !FileManager.default.fileExists(atPath: fullPath.path) else {
++                    throw ArchiveError.extractionFailed("Unsafe or duplicate 7z entry path.")
++                }
+                 try FileManager.default.createDirectory(at: fullPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+                 let outStream = try OutStream(path: try Path(fullPath.path))
+                 let streams = try ItemOutStreamArray()
+diff --git a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift
+index 997d08a66fff074029387bd46dc4a9dccc88758b..cf0948948a02b6648b44539b4b6350d9869ef738 100644
+--- a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift
++++ b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift
+@@ -49,14 +49,14 @@
+             case "cross", "x", "✕": self = .cross
+             case "square", "y", "□": self = .square
+             case "l1", "l", "lb": self = .l1
+-            case "l2", "l2", "lb": self = .l2
+-            case "l3", "l3", "lb": self = .l3
++            case "l2": self = .l2
++            case "l3": self = .l3
+             case "r1", "r", "rb": self = .r1
+-            case "r2", "r2", "rb": self = .r2
+-            case "r3", "r3", "rb": self = .r3
++            case "r2": self = .r2
++            case "r3": self = .r3
+             case "start": self = .start
+             case "select": self = .select
+-            case "analogMode": self = .analogMode
++            case "analogmode": self = .analogMode
+             case "leftanalogup": self = .leftAnalogUp
+             case "leftanalogdown": self = .leftAnalogDown
+             case "leftanalogleft": self = .leftAnalogLeft
+diff --git a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPSXButton.swift b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPSXButton.swift
+index 7aa795176a0b3d0a9c6498c51166dbae3e59b373..1cf6fdd6ff6331b91540c07bec906479241702bc 100644
+--- a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPSXButton.swift
++++ b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPSXButton.swift
+@@ -49,11 +49,11 @@
+             case "cross", "x", "✕": self = .cross
+             case "square", "y", "□": self = .square
+             case "l1", "l", "lb": self = .l1
+-            case "l2", "l2", "lb": self = .l2
+-            case "l3", "l3", "lb": self = .l3
++            case "l2": self = .l2
++            case "l3": self = .l3
+             case "r1", "r", "rb": self = .r1
+-            case "r2", "r2", "rb": self = .r2
+-            case "r3", "r3", "rb": self = .r3
++            case "r2": self = .r2
++            case "r3": self = .r3
+             case "start": self = .start
+             case "select": self = .select
+             case "analogmode": self = .analogMode
+@@ -65,8 +65,8 @@
+             case "rightanalogdown": self = .rightAnalogDown
+             case "rightanalogleft": self = .rightAnalogLeft
+             case "rightanalogright": self = .rightAnalogRight
+-            case "leftAnalog": self = .leftAnalog
+-            case "rightAnalog": self = .rightAnalog
++            case "leftanalog": self = .leftAnalog
++            case "rightanalog": self = .rightAnalog
+             case "count": self = .count
+             default: self = .up
+         }
+diff --git a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/ZPlayStationCompatibilityPolicy.swift b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/ZPlayStationCompatibilityPolicy.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..a19c43463769e12fc64972cc25e99bb6e0db167f
+--- /dev/null
++++ b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/ZPlayStationCompatibilityPolicy.swift
+@@ -0,0 +1,32 @@
++import Foundation
++
++/// Only select controller IDs and resolution values actually advertised by the running core.
++public enum ZPlayStationCompatibilityPolicy {
++    public static func controllerChoices(_ descriptors: [PortDeviceDescriptor]) -> [PortDeviceDescriptor] {
++        descriptors.filter {
++            let base = $0.deviceType & LibretroDeviceType.deviceMask
++            return base == LibretroDeviceType.joypad.rawValue || base == LibretroDeviceType.analog.rawValue
++        }
++    }
++
++    public static func preferredAnalogDevice(_ descriptors: [PortDeviceDescriptor]) -> UInt? {
++        let choices = controllerChoices(descriptors)
++        // A DualShock may be a subclass of JOYPAD, not RETRO_DEVICE_ANALOG.
++        if let dualShock = choices.first(where: {
++            $0.name.lowercased().filter { $0.isLetter || $0.isNumber }.contains("dualshock")
++        }) { return dualShock.deviceType }
++        if let analog = choices.first(where: {
++            let name = $0.name.lowercased()
++            return name.contains("dual analog") || name.contains("analog controller") ||
++                   name.contains("retropad with analog") ||
++                   ($0.deviceType & LibretroDeviceType.deviceMask) == LibretroDeviceType.analog.rawValue
++        }) { return analog.deviceType }
++        return nil
++    }
++
++    public static func resolutionChoice(_ choices: [String], upscale: Bool) -> String? {
++        let prefix = upscale ? "2x" : "1x"
++        // Includes 1x(native), 1x Native (PS2), 2x and 2x Native labels.
++        return choices.first { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix(prefix) }
++    }
++}
+diff --git a/PVCoreBridge/Tests/PVCoreBridgeTests/ZPlayStationCompatibilityPolicyTests.swift b/PVCoreBridge/Tests/PVCoreBridgeTests/ZPlayStationCompatibilityPolicyTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bef53d8292a901ff60efd085267ef9c9e9da63e
+--- /dev/null
++++ b/PVCoreBridge/Tests/PVCoreBridgeTests/ZPlayStationCompatibilityPolicyTests.swift
+@@ -0,0 +1,34 @@
++import XCTest
++@testable import PVCoreBridge
++
++final class ZPlayStationCompatibilityPolicyTests: XCTestCase {
++    func testPlayStationButtonTokensRoundTrip() {
++        XCTAssertEqual(PVPS2Button("analogMode"), .analogMode)
++        XCTAssertEqual(PVPS2Button("ANALOGMODE"), .analogMode)
++        XCTAssertEqual(PVPSXButton("leftAnalog"), .leftAnalog)
++        XCTAssertEqual(PVPSXButton("rightAnalog"), .rightAnalog)
++        XCTAssertEqual(PVPSXButton("L2"), .l2)
++        XCTAssertEqual(PVPS2Button("R3"), .r3)
++    }
++    func testDualShockSubclassPreferredOverGenericAnalog() {
++        let options = [
++            PortDeviceDescriptor(name: "Digital Controller", deviceType: 1),
++            PortDeviceDescriptor(name: "Analog", deviceType: 5),
++            PortDeviceDescriptor(name: "DualShock 2", deviceType: 513)
++        ]
++        XCTAssertEqual(ZPlayStationCompatibilityPolicy.preferredAnalogDevice(options), 513)
++    }
++    func testDoesNotSelectLightGunOrInventAnalogDevice() {
++        let options = [
++            PortDeviceDescriptor(name: "Digital Controller", deviceType: 1),
++            PortDeviceDescriptor(name: "Light Gun", deviceType: 4)
++        ]
++        XCTAssertNil(ZPlayStationCompatibilityPolicy.preferredAnalogDevice(options))
++        XCTAssertEqual(ZPlayStationCompatibilityPolicy.controllerChoices(options).map(\.deviceType), [1])
++    }
++    func testResolutionUsesOnlyAdvertisedRawValues() {
++        XCTAssertEqual(ZPlayStationCompatibilityPolicy.resolutionChoice(["1x(native)", "2x", "4x"], upscale: true), "2x")
++        XCTAssertEqual(ZPlayStationCompatibilityPolicy.resolutionChoice(["1x Native (PS2)", "2x Native"], upscale: false), "1x Native (PS2)")
++        XCTAssertNil(ZPlayStationCompatibilityPolicy.resolutionChoice(["Native", "4x"], upscale: true))
++    }
++}
+diff --git a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore+Scaling.swift b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore+Scaling.swift
+index 45c35565130317cd0f3cdfa9b665f25dae679931..45af4fae2707e8067208dce81664444745620040 100644
+--- a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore+Scaling.swift
++++ b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore+Scaling.swift
+@@ -179,13 +179,13 @@ extension PVThinLibretroCore {
+             pairs.append(("swanstation_GPU_WidescreenHack", "true"))
+             pairs.append(("swanstation_Display_AspectRatio", "16:9"))
+         }
+-        if coreIdentifier.contains("psx_hw") || coreIdentifier.contains("mednafen_psx_hw") {
++        if coreIdentifier.contains("psx_hw") || coreIdentifier.contains("psx.hw") || coreIdentifier.contains("mednafen_psx_hw") {
+             // Beetle PSX HW: key prefix is `beetle_psx_hw_` (see
+             // BeetlePSX/beetle-psx/libretro_options.h: `BEETLE_OPT(_o) ("beetle_psx_hw_" # _o)`
+             // when built with HAVE_HW). The previous `beetle_psx_widescreen_hack`
+             // was for the SOFTWARE core only.
+             pairs.append(("beetle_psx_hw_widescreen_hack", "enabled"))
+-        } else if coreIdentifier.contains("beetle_psx") || coreIdentifier.contains("mednafen_psx") {
++        } else if coreIdentifier.contains("beetle_psx") || coreIdentifier.contains("mednafen_psx") || coreIdentifier.contains("mednafen.psx") {
+             // Beetle PSX (software renderer) — no `_hw_` infix.
+             pairs.append(("beetle_psx_widescreen_hack", "enabled"))
+         }
 diff --git a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore.swift b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore.swift
 index 063eb4181fadee2ca744302646364eaa6939e28e..58452dc30dca1a63046a4aa2060ba3323b923e03 100644
 --- a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore.swift
 +++ b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore.swift
-@@ -176,6 +176,8 @@
+@@ -176,6 +176,8 @@ class PVThinLibretroCore: PVEmulatorCore, @unchecked Sendable {
      /// Set when the boot that replayed saved options failed, so teardown leaves
      /// the in-flight mark for the next launch to act on.
      var _optionReplayBootFailed = false
@@ -2754,7 +3049,7 @@ index 063eb4181fadee2ca744302646364eaa6939e28e..58452dc30dca1a63046a4aa2060ba332
  
      /// `NSError` code for a boot refused because a required system file is unusable.
      private static let invalidSystemFileErrorCode = 1
-@@ -271,6 +273,7 @@
+@@ -271,6 +273,7 @@ class PVThinLibretroCore: PVEmulatorCore, @unchecked Sendable {
          // The core declares its options during retro_init and reads them in
          // retro_load_game, so saved values have to land between the two.
          _bridge.afterCoreInitBlock = { [weak self] in
@@ -2762,7 +3057,7 @@ index 063eb4181fadee2ca744302646364eaa6939e28e..58452dc30dca1a63046a4aa2060ba332
              self?.applyPersistedCoreOptions()
          }
          // Wire physical GCController polling into the emulation thread's input poll.
-@@ -383,6 +386,7 @@
+@@ -383,6 +386,7 @@ class PVThinLibretroCore: PVEmulatorCore, @unchecked Sendable {
          // survived its saved options — unless it never got through boot.
          if !_optionReplayBootFailed {
              clearOptionReplayGuard()
@@ -2770,7 +3065,7 @@ index 063eb4181fadee2ca744302646364eaa6939e28e..58452dc30dca1a63046a4aa2060ba332
          }
          // Clear any responder-asserted joypad bits so a stuck on-screen / turbo
          // press doesn't leak into the next emulation session through our mask.
-@@ -578,7 +582,7 @@
+@@ -578,7 +582,7 @@ class PVThinLibretroCore: PVEmulatorCore, @unchecked Sendable {
          // Beetle PSX HW: use OpenGL hardware renderer instead of Vulkan.
          // Vulkan via MoltenVK has command buffer submission races with Metal
          // presentation in the thin wrapper. OpenGL works (same path as Mupen64).
@@ -2779,7 +3074,7 @@ index 063eb4181fadee2ca744302646364eaa6939e28e..58452dc30dca1a63046a4aa2060ba332
              setDefaultOption("beetle_psx_hw_renderer", value: "hardware")
              setDefaultOption("beetle_psx_hw_renderer_software_fb", value: "enabled")
          }
-@@ -969,6 +973,78 @@
+@@ -969,6 +973,78 @@ class PVThinLibretroCore: PVEmulatorCore, @unchecked Sendable {
          }
      }
  
@@ -2858,7 +3153,7 @@ index 063eb4181fadee2ca744302646364eaa6939e28e..58452dc30dca1a63046a4aa2060ba332
      /// Set a core option only if it hasn't been set yet (preserves user overrides).
      private func setDefaultOption(_ key: String, value: String) {
          _platformDefaultOptions[key] = value
-@@ -1246,6 +1322,7 @@
+@@ -1246,6 +1322,7 @@ extension PVThinLibretroCore: CoreOptional {
          DispatchQueue.main.asyncAfter(deadline: .now() + Self.optionReplayProbation) { [weak self] in
              guard PVThinLibretroCore.currentGeneration == generation else { return }
              self?.clearOptionReplayGuard()
@@ -2866,7 +3161,7 @@ index 063eb4181fadee2ca744302646364eaa6939e28e..58452dc30dca1a63046a4aa2060ba332
          }
      }
  
-@@ -1355,6 +1432,14 @@
+@@ -1355,6 +1432,14 @@ extension PVThinLibretroCore: PortDeviceConfigurable {
      /// Called from `restorePortDeviceTypes()` only when no user preference has been saved for that port.
      private func platformDefaultPortDevice(forPort port: Int) -> UInt? {
          guard let sysID = SystemIdentifier(rawValue: systemIdentifier ?? "") else { return nil }
@@ -2881,6 +3176,211 @@ index 063eb4181fadee2ca744302646364eaa6939e28e..58452dc30dca1a63046a4aa2060ba332
          if sysID == .SNES && port < 2 {
              guard MouseGameRegistry.shared.snesMousePortIndex(md5: romMD5, title: romTitleForLookup) == port else { return nil }
              // A saved mouse on the other port already consumes the shared relative motion.
+diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift
+index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..d2fc98a7dc077c1fefe1a2bd7fa862aa04ef1666 100644
+--- a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift
++++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift
+@@ -2746,6 +2746,11 @@ public final class GameImporter: GameImporting, ObservableObject {
+             return nil
+         }
+ 
++        // Z supports disc images, not arcade archive-as-ROM systems. Never
++        // run the alternate-system archive-matching path (which can read an
++        // entire large 7z into memory and choose an unsupported console).
++        if Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true { return nil }
++
+         // Use ArchiveZipSupportChecker to determine if this archive should be kept as-is
+         // This handles MAME/CPS1/2/3 ROMs that are stored as zip files
+         let (shouldKeep, systemID) = await ArchiveZipSupportChecker.shared.shouldKeepArchiveAsIs(item.url)
+@@ -2904,19 +2909,14 @@ public final class GameImporter: GameImporting, ObservableObject {
+             throw GameImporterError.unsupportedFile
+         }
+ 
+-        // Check if RAR is requested (not currently supported)
+-        if archiveType == .rar {
+-            ELOG("RAR extraction is not currently supported. Please extract manually or convert to ZIP/7Z.")
+-            throw ArchiveError.extractionFailed("RAR extraction is not supported. Please extract manually or convert to ZIP/7Z.")
+-        }
+-
+         // Create extractors (these are internal classes in PVLibrary module)
+         let extractors: [ArchiveType: ArchiveExtractor] = [
+             .zip: ZipExtractor(),
+             .sevenZip: SevenZipExtractor(),
+             .tar: TarExtractor(),
+             .bzip2: BZip2Extractor(),
+-            .gzip: GZipExtractor()
++            .gzip: GZipExtractor(),
++            .rar: RarExtractor()
+         ]
+ 
+         guard let extractor = extractors[archiveType] else {
+@@ -3089,21 +3089,10 @@ public final class GameImporter: GameImporting, ObservableObject {
+             if let archiveError = error as? ArchiveError {
+                 ELOG("ArchiveError details: \(archiveError)")
+             }
+-            // Check file size for 7z files (might be too large)
+-            if archiveType == .sevenZip {
+-                if let fileSize = try? FileManager.default.attributesOfItem(atPath: archiveURL.path)[.size] as? Int64 {
+-                    let sizeMB = fileSize / 1_000_000
+-                    ELOG("7z file size: \(fileSize) bytes (\(sizeMB) MB)")
+-                    // Increased limit: 1GB to support larger archives
+-                    let maxSize: Int64 = 1_000_000_000 // 1GB
+-                    if fileSize > maxSize {
+-                        let maxMB = maxSize / 1_000_000
+-                        throw ArchiveError.extractionFailed("7z file is too large (\(sizeMB) MB). Maximum supported size is \(maxMB) MB. Please extract manually or use ZIP format for larger archives.")
+-                    } else if fileSize > 500_000_000 { // 500MB
+-                        WLOG("7z file \(archiveURL.lastPathComponent) is large (\(sizeMB) MB). Extraction may use significant memory.")
+-                    }
+-                }
+-            }
++            // The PLzmaSDK backend streams directly to disk. An extraction
++            // failure is not evidence of a compressed-size limit; preserve its
++            // actual error for the user.
++
+         }
+ 
+         // If extraction failed, throw the error
+diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterSystemsService.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterSystemsService.swift
+index fb8df7a9142c5744a55b1ac19a3cd050fdd1d6e0..5fc55318065ba841ffc0b105e8b6c2714baf82ae 100644
+--- a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterSystemsService.swift
++++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterSystemsService.swift
+@@ -137,10 +137,20 @@ class GameImporterSystemsService: GameImporterSystemsServicing {
+             parentDirectory: parentDirectory
+         )
+ 
++        let isZ = Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true
++        // Only PlayStation candidates belong in Z's library. Otherwise generic
++        // extensions such as ISO, BIN and CHD can be silently assigned to PSP,
++        // Saturn, or another unsupported system and disappear from the shelf.
+         @inline(__always)
+         func cacheAndReturn(_ systems: [SystemIdentifier]) -> [SystemIdentifier] {
+-            cacheSystems(systems.isEmpty ? nil : systems, for: cacheKey)
+-            return systems
++            let candidates = isZ ? systems.filter { $0 == .PSX || $0 == .PS2 } : systems
++            cacheSystems(candidates.isEmpty ? nil : candidates, for: cacheKey)
++            return candidates
++        }
++
++        // Inspect actual disc boot configuration before filename cache or MD5.
++        if isZ, let discSystem = ZPlayStationDiscProbe.identify(item.url) {
++            return cacheAndReturn([discSystem])
+         }
+ 
+         if let cached = cachedSystems(for: cacheKey) {
+@@ -173,6 +183,9 @@ class GameImporterSystemsService: GameImporterSystemsServicing {
+                 systemIdentifiers.append(identifier)
+             }
+         }
++        if isZ {
++            systemIdentifiers = systemIdentifiers.filter { $0 == .PSX || $0 == .PS2 }
++        }
+         DLOG("- Found \(systemIdentifiers.count) compatible systems by extension")
+ 
+         let hasKnownExtension = !fileExtension.isEmpty && !systemIdentifiers.isEmpty
+diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZPlayStationDiscProbe.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZPlayStationDiscProbe.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..207bae5a48819a24616ee9b0f4ef947155e7f8c7
+--- /dev/null
++++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZPlayStationDiscProbe.swift
+@@ -0,0 +1,98 @@
++import Foundation
++import PVSystems
++
++/// Read only the ISO9660 descriptor, root directory, and SYSTEM.CNF.
++/// Unlike guessing from '.iso', this distinguishes the actual PS1 and PS2
++/// boot commands without hashing the entire disc or loading it into memory.
++enum ZPlayStationDiscProbe {
++    static func identify(_ input: URL) -> SystemIdentifier? {
++        let ext = input.pathExtension.lowercased()
++        let url: URL
++        if ext == "cue" {
++            // Use a data track referenced by the cue; never access an absolute
++            // path or escape the directory containing the selected disc.
++            guard let handle = try? FileHandle(forReadingFrom: input) else { return nil }
++            defer { try? handle.close() }
++            guard let bytes = try? handle.read(upToCount: 65_536),
++                  let text = String(data: bytes, encoding: .utf8) ?? String(data: bytes, encoding: .isoLatin1) else { return nil }
++            var current: String?
++            var dataTrack: URL?
++            for line in text.components(separatedBy: .newlines) {
++                let part = line.trimmingCharacters(in: .whitespaces)
++                if part.uppercased().hasPrefix("FILE ") {
++                    let value = part.dropFirst(5).trimmingCharacters(in: .whitespaces)
++                    if value.hasPrefix("\""), let end = value.dropFirst().firstIndex(of: "\"") {
++                        current = String(value[value.index(after: value.startIndex)..<end])
++                    } else { current = value.split(separator: " ").first.map(String.init) }
++                } else if part.uppercased().hasPrefix("TRACK ") && part.uppercased().contains("MODE"),
++                          let name = current, !name.isEmpty, !name.contains("/"), !name.contains("\\"), name != ".", name != ".." {
++                    dataTrack = input.deletingLastPathComponent().appendingPathComponent(name)
++                    break
++                }
++            }
++            guard let dataTrack else { return nil }
++            url = dataTrack
++        } else if ["iso", "bin", "img", "mdf"].contains(ext) {
++            url = input
++        } else { return nil }
++
++        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
++        defer { try? file.close() }
++        func sector(_ lba: UInt64, stride: UInt64, offset: UInt64) -> [UInt8]? {
++            guard lba <= 4_000_000 else { return nil }
++            do {
++                try file.seek(toOffset: lba * stride + offset)
++                guard let data = try file.read(upToCount: 2048), data.count == 2048 else { return nil }
++                return Array(data)
++            } catch { return nil }
++        }
++        func little(_ bytes: [UInt8], _ index: Int) -> UInt32 {
++            UInt32(bytes[index]) | UInt32(bytes[index + 1]) << 8 |
++                UInt32(bytes[index + 2]) << 16 | UInt32(bytes[index + 3]) << 24
++        }
++        // ISO, raw Mode 1, raw Mode 2 Form 1.
++        for (stride, offset) in [(UInt64(2048), UInt64(0)), (2352, 16), (2352, 24)] {
++            guard let pvd = sector(16, stride: stride, offset: offset),
++                  pvd[0] == 1, Array(pvd[1...5]) == Array("CD001".utf8),
++                  pvd[156] >= 34 else { continue }
++            let rootLBA = UInt64(little(pvd, 158))
++            let rootSize = Int(little(pvd, 166))
++            guard rootSize > 0, rootSize <= 256 * 1024 else { continue }
++            for index in 0..<((rootSize + 2047) / 2048) {
++                guard let dir = sector(rootLBA + UInt64(index), stride: stride, offset: offset) else { break }
++                var pos = 0
++                while pos + 34 <= dir.count {
++                    let length = Int(dir[pos])
++                    if length == 0 { break } // next logical sector
++                    guard length >= 34, pos + length <= dir.count else { break }
++                    let nameLength = Int(dir[pos + 32])
++                    if nameLength > 0, 33 + nameLength <= length,
++                       let name = String(bytes: dir[(pos+33)..<(pos+33+nameLength)], encoding: .ascii),
++                       name.uppercased().split(separator: ";").first == "SYSTEM.CNF" {
++                        let lba = UInt64(little(dir, pos + 2))
++                        let count = Int(little(dir, pos + 10))
++                        guard count > 0, count <= 16_384 else { return nil }
++                        var config: [UInt8] = []
++                        for block in 0..<((count + 2047) / 2048) {
++                            guard let bytes = sector(lba + UInt64(block), stride: stride, offset: offset) else { return nil }
++                            config += bytes
++                        }
++                        let text = String(decoding: config.prefix(count), as: UTF8.self).uppercased()
++                        for line in text.components(separatedBy: .newlines) {
++                            let fields = line.split(separator: "=", maxSplits: 1)
++                            guard fields.count == 2 else { continue }
++                            let key = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
++                            let value = fields[1].trimmingCharacters(in: .whitespacesAndNewlines)
++                            guard value.hasPrefix("CDROM") else { continue }
++                            if key == "BOOT2" { return .PS2 }
++                            if key == "BOOT" { return .PSX }
++                        }
++                        return nil
++                    }
++                    pos += length
++                }
++            }
++        }
++        return nil
++    }
++}
 diff --git a/PVUI/Package.swift b/PVUI/Package.swift
 index ed6591a915d6aff75a8f7b8c196f4c543f6b334b..289b8e0fc222b96168ea49f9f0a987565e39fce4 100644
 --- a/PVUI/Package.swift
@@ -3031,10 +3531,18 @@ index ffef30bf24ae780aad99647e852bb85622ff6971..20cdcaba98f8abac25af3e5079512930
          "systemShortName",
          "systemIdentifier",
 diff --git a/PVUI/Sources/PVSwiftUI/Home/HomeViewModel.swift b/PVUI/Sources/PVSwiftUI/Home/HomeViewModel.swift
-index 74260a5eaa08a331a3fb37dd343a41d9d82070d2..0a1259145722a48d1321dcbc5d13cf70ee7ddb3b 100644
+index 74260a5eaa08a331a3fb37dd343a41d9d82070d2..6fc18b5b22d5e0314116514760ce08ce2d0c4d7b 100644
 --- a/PVUI/Sources/PVSwiftUI/Home/HomeViewModel.swift
 +++ b/PVUI/Sources/PVSwiftUI/Home/HomeViewModel.swift
-@@ -57,11 +57,15 @@ final class HomeViewModel: ObservableObject {
+@@ -24,6 +24,7 @@ final class HomeViewModel: ObservableObject {
+     // MARK: - Published snapshot models
+ 
+     @Published var allGamesModels: [GameCellModel] = []
++    @Published private(set) var hasLoadedAllGames = false
+     @Published var favoritesModels: [GameCellModel] = []
+     @Published var recentlyPlayedModels: [GameCellModel] = []
+     @Published var mostPlayedModels: [GameCellModel] = []
+@@ -57,11 +58,15 @@ final class HomeViewModel: ObservableObject {
  
      /// Set to true in deinit to prevent pending Tasks from writing to @Published properties.
      private var isShuttingDown = false
@@ -3051,7 +3559,7 @@ index 74260a5eaa08a331a3fb37dd343a41d9d82070d2..0a1259145722a48d1321dcbc5d13cf70
          startModelObservations()
      }
  
-@@ -83,8 +87,11 @@ final class HomeViewModel: ObservableObject {
+@@ -83,8 +88,11 @@ final class HomeViewModel: ObservableObject {
                  self.modelsRealm = realm
  
                  // All games (exclude hidden patch variants until "Add as separate tile")
@@ -3064,7 +3572,7 @@ index 74260a5eaa08a331a3fb37dd343a41d9d82070d2..0a1259145722a48d1321dcbc5d13cf70
                  self.allGamesToken = allGames.observe(
                      keyPaths: GameCellModel.observedKeyPaths,
                      on: self.modelsQueue
-@@ -102,6 +109,9 @@ final class HomeViewModel: ObservableObject {
+@@ -102,6 +110,9 @@ final class HomeViewModel: ObservableObject {
                      }
                  }
  
@@ -3074,12 +3582,24 @@ index 74260a5eaa08a331a3fb37dd343a41d9d82070d2..0a1259145722a48d1321dcbc5d13cf70
                  // Favorites
                  let favorites = realm.objects(PVGame.self)
                      .filter("isFavorite == true AND isHiddenPatchVariant == false")
+@@ -198,7 +209,10 @@ final class HomeViewModel: ObservableObject {
+ 
+             Task { @MainActor [weak self] in
+                 guard let self, !self.isShuttingDown else { return }
+-                if let all { self.allGamesModels = all }
++                if let all {
++                    self.allGamesModels = all
++                    self.hasLoadedAllGames = true
++                }
+                 if let favs { self.favoritesModels = favs }
+                 if let most { self.mostPlayedModels = most }
+                 if let recents { self.recentlyPlayedModels = recents }
 diff --git a/PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift b/PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..82ec5f777eae73b18ed77831196a441662ee8fee
+index 0000000000000000000000000000000000000000..b906033c5d5bdc7a8c6bac99ed63783e193ab211
 --- /dev/null
 +++ b/PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift
-@@ -0,0 +1,422 @@
+@@ -0,0 +1,439 @@
 +#if os(iOS)
 +import SwiftUI
 +import UIKit
@@ -3090,6 +3610,9 @@ index 0000000000000000000000000000000000000000..82ec5f777eae73b18ed77831196a4416
 +@MainActor
 +struct ZCoverFlowLibrary: View {
 +    var onImport: () -> Void
++    var onImportStatus: () -> Void
++    var importMessage: String? = nil
++    var importing: Bool = false
 +    var onSettings: () -> Void
 +    var onPlay: (String) -> Void
 +    var onChooseCore: (String) -> Void
@@ -3130,6 +3653,16 @@ index 0000000000000000000000000000000000000000..82ec5f777eae73b18ed77831196a4416
 +                background
 +                VStack(spacing: landscape ? 4 : 12) {
 +                    header
++                    if let importMessage {
++                        HStack(spacing: 8) {
++                            if importing { ProgressView().tint(.white) }
++                            Text(importMessage).font(.footnote).lineLimit(3)
++                            Button("Подробнее", action: onImportStatus).font(.footnote.bold())
++                        }
++                        .foregroundStyle(.white)
++                        .padding(10)
++                        .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
++                    }
 +                    Spacer(minLength: 0)
 +                    if games.isEmpty {
 +                        emptyLibrary
@@ -3160,9 +3693,10 @@ index 0000000000000000000000000000000000000000..82ec5f777eae73b18ed77831196a4416
 +            ZTowerScene(games: games, isStartup: false) { showingStatistics = false }
 +                .presentationDragIndicator(.visible)
 +        }
-+        .task {
-+            guard !ZStartupState.shared.didShow else { return }
++        .task(id: library.hasLoadedAllGames) {
++            guard library.hasLoadedAllGames, !ZStartupState.shared.didShow else { return }
 +            ZStartupState.shared.didShow = true
++            guard !games.isEmpty else { return }
 +            showingIntro = true
 +            do {
 +                try await Task.sleep(for: .seconds(3.6))
@@ -3210,7 +3744,7 @@ index 0000000000000000000000000000000000000000..82ec5f777eae73b18ed77831196a4416
 +            Image(systemName: "opticaldiscdrive")
 +                .font(.system(size: 57, weight: .thin))
 +                .foregroundStyle(.purple)
-+            Text("Твоя коллекция")
++            Text("Пока нет игр")
 +                .font(.custom("HelveticaNeue-Light", size: 25, relativeTo: .title2))
 +            Text("Нажми «+» и выбери образ диска или архив в приложении «Файлы».")
 +                .font(.custom("HelveticaNeue-Light", size: 16, relativeTo: .callout))
@@ -3225,6 +3759,9 @@ index 0000000000000000000000000000000000000000..82ec5f777eae73b18ed77831196a4416
 +                    .foregroundStyle(.black)
 +            }
 +            .buttonStyle(.plain)
++            Button("Статус импорта", action: onImportStatus)
++                .font(.footnote)
++                .foregroundStyle(.secondary)
 +            Button("Настройки", action: onSettings)
 +                .font(.footnote)
 +                .foregroundStyle(.secondary)
@@ -3337,7 +3874,7 @@ index 0000000000000000000000000000000000000000..82ec5f777eae73b18ed77831196a4416
 +                            .tracking(0.4)
 +                            .foregroundStyle(.white)
 +                            .lineLimit(2)
-+                        Text(ZGenre.category(for: selectedGame.genres).rawValue)
++                        Text(ZGenre.category(for: selectedGame.genres, title: selectedGame.title).rawValue)
 +                            .font(.custom("HelveticaNeue-Light", size: 14, relativeTo: .caption))
 +                            .tracking(0.5)
 +                            .foregroundStyle(.white.opacity(0.66))
@@ -3504,10 +4041,10 @@ index 0000000000000000000000000000000000000000..82ec5f777eae73b18ed77831196a4416
 +#endif
 diff --git a/PVUI/Sources/PVSwiftUI/Home/ZTowerScene.swift b/PVUI/Sources/PVSwiftUI/Home/ZTowerScene.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..199881118a2ae5046e7019a64c7af4162f406ccf
+index 0000000000000000000000000000000000000000..c6fb711ebf05c017c6e09034c1f3b51d978c999b
 --- /dev/null
 +++ b/PVUI/Sources/PVSwiftUI/Home/ZTowerScene.swift
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,280 @@
 +#if os(iOS)
 +import SwiftUI
 +import AVFoundation
@@ -3524,7 +4061,7 @@ index 0000000000000000000000000000000000000000..199881118a2ae5046e7019a64c7af416
 +
 +    var id: Self { self }
 +
-+    static func category(for raw: String?) -> ZGenre {
++    static func category(for raw: String?, title: String = "") -> ZGenre {
 +        let value = (raw ?? "").lowercased()
 +        let categories: [(ZGenre, [String])] = [
 +            (.openWorld, ["open world", "open-world", "sandbox", "открытый мир"]),
@@ -3534,7 +4071,26 @@ index 0000000000000000000000000000000000000000..199881118a2ae5046e7019a64c7af416
 +            (.action, ["action", "shooter", "fighting", "beat 'em up", "экшен", "шутер"]),
 +            (.adventure, ["adventure", "platform", "приключен", "платформ"])
 +        ]
-+        return categories.first { pair in pair.1.contains(where: { value.contains($0) }) }?.0 ?? .other
++        // Game databases sometimes label open-world games only as Action.
++        // Recognize established open-world series before the generic label.
++        let name = title.lowercased()
++        let knownOpenWorld = ["grand theft auto", "gta iii", "gta 3", "gta vice city", "gta san andreas", "gta liberty city", "gta vice city stories", "true crime:", "the getaway", "scarface: the world is yours", "bully"]
++        if knownOpenWorld.contains(where: { name == $0 || name.hasPrefix($0 + " ") || name.hasPrefix($0 + ":") }) {
++            return .openWorld
++        }
++        if let category = categories.first(where: { pair in pair.1.contains(where: { value.contains($0) }) })?.0 {
++            return category
++        }
++        // Metadata remains authoritative. For unavailable/missing genres, only
++        // use identifiable series; don't guess from generic words like "world".
++        let series: [(ZGenre, [String])] = [
++            (.sports, ["fifa", "pro evolution soccer", "winning eleven", "nba 2k", "madden nfl", "tony hawk"]),
++            (.racing, ["gran turismo", "need for speed", "ridge racer", "burnout", "colin mcrae rally"]),
++            (.rolePlaying, ["final fantasy", "dragon quest", "kingdom hearts", "persona", "suikoden"]),
++            (.action, ["tekken", "mortal kombat", "street fighter", "god of war", "devil may cry", "metal gear solid", "resident evil"]),
++            (.adventure, ["tomb raider", "crash bandicoot", "spyro", "jak and daxter", "ratchet & clank"])
++        ]
++        return series.first { pair in pair.1.contains(where: { name == $0 || name.hasPrefix($0 + " ") || name.hasPrefix($0 + ":") || name.hasPrefix($0 + "'") }) }?.0 ?? .other
 +    }
 +
 +    /// Compressed height scale: zero playtime is zero blocks; a long session cannot overflow the scene.
@@ -3590,7 +4146,7 @@ index 0000000000000000000000000000000000000000..199881118a2ae5046e7019a64c7af416
 +
 +    private var seconds: [ZGenre: Int] {
 +        games.reduce(into: [:]) { result, game in
-+            let genre = ZGenre.category(for: game.genres)
++            let genre = ZGenre.category(for: game.genres, title: game.title)
 +            result[genre, default: 0] += max(0, game.timeSpentInGame)
 +        }
 +    }
@@ -3776,15 +4332,118 @@ index 0000000000000000000000000000000000000000..8117764b2542257477b1d0eae29df223
 +++ b/PVUI/Sources/PVSwiftUI/Resources/ZStartup/README.txt
 @@ -0,0 +1 @@
 +Optional personal startup audio: ZStartup.m4a. Do not add recordings to a public repository without permission. The app also recognizes ZStartup.m4a in its Documents directory.
+diff --git a/PVUI/Sources/PVSwiftUI/RootView/LiveContainerGamePicker.swift b/PVUI/Sources/PVSwiftUI/RootView/LiveContainerGamePicker.swift
+index 9c1032893e1c8ee2f4f8e9b71a47e62977ce5641..78f7dee6580ac8df3f55f5b5ebee0e52096fd425 100644
+--- a/PVUI/Sources/PVSwiftUI/RootView/LiveContainerGamePicker.swift
++++ b/PVUI/Sources/PVSwiftUI/RootView/LiveContainerGamePicker.swift
+@@ -22,7 +22,7 @@ extension View {
+         types: [UTType],
+         completion: @escaping (Result<[URL], Error>) -> Void
+     ) -> some View {
+-        if LibraryImportHost.isLiveContainer {
++        if LibraryImportHost.isLiveContainer || Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true {
+             #if os(iOS)
+             sheet(isPresented: isPresented) {
+                 LiveContainerGamePicker(types: types) { urls in
 diff --git a/PVUI/Sources/PVSwiftUI/RootView/PVLibraryRootView.swift b/PVUI/Sources/PVSwiftUI/RootView/PVLibraryRootView.swift
-index abe3cd871480734791279b4b4644bf9fa53574ee..54260e990c7be8eb0f7b785658be5ab0e84ab605 100644
+index abe3cd871480734791279b4b4644bf9fa53574ee..da3588af6645707ac51b7ed1551c993777a45cd7 100644
 --- a/PVUI/Sources/PVSwiftUI/RootView/PVLibraryRootView.swift
 +++ b/PVUI/Sources/PVSwiftUI/RootView/PVLibraryRootView.swift
-@@ -280,7 +280,43 @@
+@@ -27,6 +27,9 @@ public struct PVLibraryRootView: View {
+     #if os(iOS)
+     @ObservedObject private var controllerShortcuts = PVFeatureFlagsManager.shared.flag(.libraryControllerShortcuts)
+     @State private var showsControllerDestinations = false
++    @State private var zImportMessage: String?
++    @State private var zImporting = false
++    @State private var zCopying = false
+     @State private var pendingDestination: (() -> Void)?
+     #endif
+     @State private var navigationTask: Task<Void, Never>?
+@@ -111,8 +114,17 @@ public struct PVLibraryRootView: View {
+             .libraryGameImporter(isPresented: $navigation.showsFileImporter, types: [.data, .item]) { result in
+                 switch result {
+                 case .success(let urls):
++                    #if os(iOS)
++                    if Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true {
++                        startZImport(urls)
++                    } else {
++                        navigation.updatesController.handlePickedDocuments(urls)
++                        navigation.didTapImports()
++                    }
++                    #else
+                     navigation.updatesController.handlePickedDocuments(urls)
+                     navigation.didTapImports()
++                    #endif
+                 case .failure(let error):
+                     navigation.showMessage(error.localizedDescription, title: "Unable to Import Files")
+                 }
+@@ -164,6 +176,11 @@ public struct PVLibraryRootView: View {
+             }
+             #endif
+             #if os(iOS)
++            .onReceive(navigation.gameImporter.importQueuePublisher.receive(on: DispatchQueue.main)) { items in
++                guard Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true,
++                      !zCopying, !items.isEmpty else { return }
++                updateZImportStatus(items)
++            }
+             .onChange(of: controllerShortcuts.value) {
+                 if !controllerShortcuts.value {
+                     navigation.viewModel.headerFocus = nil
+@@ -280,7 +297,96 @@ public struct PVLibraryRootView: View {
      }
      #endif
  
 +    #if os(iOS)
++    @MainActor
++    private func startZImport(_ urls: [URL]) {
++        guard !urls.isEmpty else { return }
++        guard !zCopying else {
++            zImportMessage = "Предыдущие файлы ещё копируются. Подожди немного."
++            return
++        }
++        zCopying = true
++        zImporting = true
++        zImportMessage = "Копирование файлов: \(urls.count)…"
++        navigation.updatesController.resume()
++        navigation.updatesController.handlePickedDocuments(urls) { result in
++            zCopying = false
++            switch result {
++            case .success:
++                zImportMessage = "Файлы приняты. Определяю игру и распаковываю архив…"
++                zImporting = true
++                Task { @MainActor in
++                    let items = await navigation.gameImporter.importQueue
++                    if !items.isEmpty { updateZImportStatus(items) }
++                }
++            case .failure(let error):
++                zImporting = false
++                zImportMessage = "Не удалось скопировать файл: \(error.localizedDescription)"
++                navigation.showMessage(error.localizedDescription, title: "Ошибка импорта")
++            }
++        }
++    }
++
++    @MainActor
++    private func updateZImportStatus(_ items: [ImportQueueItem]) {
++        if let item = items.first(where: { if case .failure = $0.status { return true }; return false }),
++           case .failure(let error) = item.status {
++            zImporting = false
++            zImportMessage = "Ошибка импорта: \(error.localizedDescription)"
++        } else if items.contains(where: { if case .conflict = $0.status { return true }; return false }) {
++            zImporting = false
++            zImportMessage = "Не удалось сразу определить PS1 или PS2. Открой статус импорта."
++        } else if items.contains(where: { $0.status.isPartial }) {
++            zImporting = false
++            zImportMessage = "Не хватает файлов диска. Открой статус импорта."
++        } else if items.allSatisfy({ $0.status.isSuccess }) {
++            zImporting = false
++            zImportMessage = "Импорт завершён."
++        } else {
++            zImporting = true
++            zImportMessage = "Импорт игр: \(items.filter { $0.status.isSuccess }.count) из \(items.count)…"
++        }
++    }
++
 +    @MainActor
 +    private func gameForZLibrary(_ md5: String) -> PVGame? {
 +        let realm = RomDatabase.sharedInstance.realm
@@ -3797,7 +4456,10 @@ index abe3cd871480734791279b4b4644bf9fa53574ee..54260e990c7be8eb0f7b785658be5ab0
      private var libraryContent: some View {
 +        #if os(iOS)
 +        ZCoverFlowLibrary(
-+            onImport: { navigation.showsFileImporter = true },
++            onImport: { if !zCopying { navigation.showsFileImporter = true } },
++            onImportStatus: navigation.didTapImports,
++            importMessage: zImportMessage,
++            importing: zImporting,
 +            onSettings: navigation.didTapSettings,
 +            onPlay: { md5 in
 +                guard let game = gameForZLibrary(md5) else {
@@ -3824,7 +4486,7 @@ index abe3cd871480734791279b4b4644bf9fa53574ee..54260e990c7be8eb0f7b785658be5ab0
          PVLibraryDrawerHost(viewModel: navigation.viewModel) {
              GeometryReader { geometry in
                  VStack(spacing: 0) {
-@@ -330,6 +366,7 @@
+@@ -330,6 +436,7 @@ public struct PVLibraryRootView: View {
              SideMenuView(gameLibrary: navigation.gameLibrary, viewModel: navigation.viewModel, delegate: navigation, rootDelegate: navigation)
          }
          .overlay { LibraryProgressOverlay() }
@@ -3832,6 +4494,332 @@ index abe3cd871480734791279b4b4644bf9fa53574ee..54260e990c7be8eb0f7b785658be5ab0
      }
  
      @ViewBuilder
+diff --git a/PVUI/Sources/PVUIBase/ArtworkLoader.swift b/PVUI/Sources/PVUIBase/ArtworkLoader.swift
+index dd5a4ad714e8403a01509de5c52d53a2715592f0..f7d43823dd29190b5ea5de243a4000057903d07a 100644
+--- a/PVUI/Sources/PVUIBase/ArtworkLoader.swift
++++ b/PVUI/Sources/PVUIBase/ArtworkLoader.swift
+@@ -34,18 +34,40 @@ public class ArtworkLoader: ObservableObject {
+     /// Notifies views that artwork was cached for the given game IDs so they can retry loading.
+     public func notifyArtworkAvailable(gameIds: Set<String>) {
+         guard !gameIds.isEmpty else { return }
+-        // Clear memo caches so the next load hits disk.
+-        // gameIds may contain md5Hash values (from sync/import notifications)
+-        // or UUID-based game IDs. Clear both lookup caches to be safe.
++        // Notifications can contain the Realm MD5 primary key while artwork tasks
++        // use the game UUID. Resolve both identities before cancelling any old load.
++        var resolvedIDs = gameIds
++        let realm = RomDatabase.sharedInstance.realm
+         for id in gameIds {
++            for key in [id, id.uppercased(), id.lowercased()] {
++                if let game = realm.object(ofType: PVGame.self, forPrimaryKey: key) {
++                    resolvedIDs.insert(game.id)
++                    resolvedIDs.insert(game.md5Hash)
++                    break
++                }
++            }
++        }
++        for id in resolvedIDs {
+             clearLocalURLCache(forGameId: id)
+             cancelLoading(for: id)
+         }
+-        artworkBecameAvailable.send(gameIds)
++        artworkBecameAvailable.send(resolvedIDs)
++    }
++
++    /// A cover URL can change while an older request for the same game is in flight.
++    private struct LoadingKey: Hashable {
++        let gameId: String
++        let artworkURL: String
++        let budget: String
++        let pixelate: Bool
+     }
+ 
+-    /// Active loading tasks by game ID to prevent duplicate loads
+-    private var loadingTasks: [String: Task<UIImage?, Error>] = [:]
++    private struct LoadingEntry {
++        let generation: UUID
++        let task: Task<UIImage?, Error>
++    }
++
++    private var loadingTasks: [LoadingKey: LoadingEntry] = [:]
+ 
+     /// Recently accessed game IDs to prioritize caching
+     private var recentlyAccessedIds = Set<String>()
+@@ -92,7 +114,7 @@ public class ArtworkLoader: ObservableObject {
+         pixelateSub = Task { @MainActor [weak self] in
+             for await _ in Defaults.updates(.pixelateLibraryArtwork, initial: false) {
+                 guard let self else { return }
+-                for task in self.loadingTasks.values { task.cancel() }
++                for entry in self.loadingTasks.values { entry.task.cancel() }
+                 self.loadingTasks.removeAll()
+                 self.artworkNeedsReload.send()
+             }
+@@ -130,12 +152,13 @@ public class ArtworkLoader: ObservableObject {
+         // De-duplicate per (game, decode budget, mosaic mode) — a grid thumbnail
+         // request must not be satisfied by an in-flight detail-sized load, or vice versa.
+         let pixelate = Defaults[.pixelateLibraryArtwork]
+-        let taskKey = Self.loadingTaskKey(gameId: gameId, target: downsampleTarget, pixelate: pixelate)
++        let taskKey = LoadingKey(gameId: gameId, artworkURL: artworkURL,
++                                 budget: "\(downsampleTarget.rawValue)", pixelate: pixelate)
+ 
+         // If there's already a task loading this artwork, join it
+         if let existingTask = loadingTasks[taskKey] {
+             do {
+-                return try await existingTask.value
++                return try await existingTask.task.value
+             } catch {
+                 DLOG("Error loading artwork for \(gameTitle): \(error.localizedDescription)")
+                 return nil
+@@ -143,44 +166,43 @@ public class ArtworkLoader: ObservableObject {
+         }
+ 
+         // Create a new loading task — fetch image off main thread via detached task
++        let generation = UUID()
+         let loadingTask = Task(priority: priority) {
+             try Task.checkCancellation()
+-
+-            // Run the actual disk I/O off the MainActor to avoid blocking UI
+-            let image = try await Task.detached(priority: priority) {
++            // Detached decoding must be cancelled explicitly when the cached request is invalidated.
++            let worker = Task.detached(priority: priority) {
+                 try Task.checkCancellation()
+                 let image = await PVMediaCache.shareInstance().image(forKey: artworkURL, downsampleTo: downsampleTarget)
++                try Task.checkCancellation()
+                 guard pixelate, let image else { return image }
+                 return ArtworkMosaic.pixellate(image) ?? image
+-            }.value
+-
++            }
++            let image = try await withTaskCancellationHandler {
++                try await worker.value
++            } onCancel: {
++                worker.cancel()
++            }
++            try Task.checkCancellation()
+             return image
+         }
+ 
+-        // Store the task
+-        loadingTasks[taskKey] = loadingTask
++        loadingTasks[taskKey] = LoadingEntry(generation: generation, task: loadingTask)
++        defer {
++            // An invalidated old task must not remove the newer request stored for this key.
++            if loadingTasks[taskKey]?.generation == generation { loadingTasks[taskKey] = nil }
++        }
+ 
+         do {
+             // Wait for the task to complete
+             let result = try await loadingTask.value
+ 
+-            // Remove the task from the dictionary
+-            loadingTasks[taskKey] = nil
+-
+             return result
+         } catch {
+-            // Remove the task from the dictionary on error
+-            loadingTasks[taskKey] = nil
+             DLOG("Error loading artwork for \(gameTitle): \(error.localizedDescription)")
+             return nil
+         }
+     }
+ 
+-    /// Key for the in-flight-load dictionary: one entry per game, decode budget and mosaic mode.
+-    private static func loadingTaskKey(gameId: String, target: ArtworkDownsampleTarget, pixelate: Bool) -> String {
+-        "\(gameId)@\(target.rawValue)\(pixelate ? "#px" : "")"
+-    }
+-
+     /// Legacy method for backward compatibility - extracts values on main thread
+     /// - Parameters:
+     ///   - game: The game to load artwork for (must be called from main thread)
+@@ -220,18 +242,11 @@ public class ArtworkLoader: ObservableObject {
+         }
+     }
+ 
+-    /// Cancel loading for a specific game.
+-    ///
+-    /// `loadingTasks` is keyed by game ID *and* decode budget, so every budget
+-    /// must be cleared — indexing by the bare game ID would silently match
+-    /// nothing and leak the entry.
++    /// Cancel every in-flight URL and decode budget for this game.
+     public func cancelLoading(for gameId: String) {
+-        for target in ArtworkDownsampleTarget.allCases {
+-            for pixelate in [false, true] {
+-                let key = Self.loadingTaskKey(gameId: gameId, target: target, pixelate: pixelate)
+-                loadingTasks[key]?.cancel()
+-                loadingTasks[key] = nil
+-            }
++        let keys = loadingTasks.keys.filter { $0.gameId.caseInsensitiveCompare(gameId) == .orderedSame }
++        for key in keys {
++            loadingTasks.removeValue(forKey: key)?.task.cancel()
+         }
+     }
+ 
+diff --git a/PVUI/Sources/PVUIBase/Game Library/PVGameLibraryUpdatesController.swift b/PVUI/Sources/PVUIBase/Game Library/PVGameLibraryUpdatesController.swift
+index d779ac55b32eacadd2ec954a7937dd8fd13ee34c..55dccdb174e55a62642106fc4e055f3b44cc6540 100644
+--- a/PVUI/Sources/PVUIBase/Game Library/PVGameLibraryUpdatesController.swift	
++++ b/PVUI/Sources/PVUIBase/Game Library/PVGameLibraryUpdatesController.swift	
+@@ -814,10 +814,115 @@ extension PVGameLibraryUpdatesController: ConflictsController {
+ 
+ /// Picked documents controller handler
+ public extension PVGameLibraryUpdatesController {
+-    func handlePickedDocuments(_ urls: [URL]) {
+-        // Start async file copying with progress tracking
++    func handlePickedDocuments(_ urls: [URL], completion: (@MainActor (Result<Void, Error>) -> Void)? = nil) {
++        let isZ = Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true
++        // Hold the file provider's grant while the selection is still valid,
++        // including the time before the asynchronous copy actually starts.
++        let scoped = isZ ? urls.filter { $0.startAccessingSecurityScopedResource() } : []
+         Task {
+-            await copyFilesToImports(urls: urls)
++            defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
++            if isZ {
++                do {
++                    try await copyZSelectionToImports(urls: urls)
++                    await completion?(.success(()))
++                } catch {
++                    await completion?(.failure(error))
++                }
++            } else {
++                await copyFilesToImports(urls: urls)
++                await completion?(.success(()))
++            }
++        }
++    }
++
++    /// Stage the complete Files selection before the watched import directory can see it.
++    /// A CUE or M3U must not race ahead of its multi-gigabyte track. Keep the original
++    /// names together and never overwrite an existing import or the user's source.
++    private func copyZSelectionToImports(urls: [URL]) async throws {
++        guard !urls.isEmpty else { return }
++        let manager = FileManager.default
++        let destinationRoot = Paths.romsImportPath
++        let stageRoot = manager.temporaryDirectory
++            .appendingPathComponent("z-stage-\(UUID().uuidString)", isDirectory: true)
++        var operations: [(source: URL, staged: URL, destination: URL, id: UUID)] = []
++        var published = Set<UUID>()
++        defer { try? manager.removeItem(at: stageRoot) }
++
++        for source in urls {
++            let destination = destinationRoot.appendingPathComponent(source.lastPathComponent)
++            let staged = stageRoot.appendingPathComponent(source.lastPathComponent)
++            let id = await FileCopyProgressTracker.shared.startCopyOperation(sourceURL: source,
++                                                                             destinationURL: destination)
++            operations.append((source, staged, destination, id))
++        }
++
++        do {
++            try manager.createDirectory(at: destinationRoot, withIntermediateDirectories: true)
++            try manager.createDirectory(at: stageRoot, withIntermediateDirectories: false)
++            var filenames = Set<String>()
++            for item in operations {
++                let normalized = item.destination.lastPathComponent.lowercased()
++                guard filenames.insert(normalized).inserted,
++                      !manager.fileExists(atPath: item.destination.path) else {
++                    throw NSError(domain: "ZImport", code: 1,
++                                  userInfo: [NSLocalizedDescriptionKey:
++                                    "Файл \(item.destination.lastPathComponent) уже есть среди импортируемых. Дождись завершения импорта."])
++                }
++            }
++            for item in operations {
++                try Task.checkCancellation()
++                await FileCopyProgressTracker.shared.updateProgress(
++                    operationId: item.id, copiedBytes: 0, status: .copying)
++                // File providers (including iCloud) may need a coordinated download.
++                let source = item.source
++                let staged = item.staged
++                // Do blocking provider coordination and multi-GB disk I/O away
++                // from UI work, even when the picker completes on the main actor.
++                try await Task.detached(priority: .userInitiated) {
++                    let coordinator = NSFileCoordinator()
++                    var coordinationError: NSError?
++                    var copyError: Error?
++                    coordinator.coordinate(readingItemAt: source, options: .withoutChanges,
++                                           error: &coordinationError) { readingURL in
++                        do { try FileManager.default.copyItem(at: readingURL, to: staged) }
++                        catch { copyError = error }
++                    }
++                    if let coordinationError { throw coordinationError }
++                    if let copyError { throw copyError }
++                }.value
++                guard manager.fileExists(atPath: item.staged.path) else {
++                    throw CocoaError(.fileReadUnknown)
++                }
++            }
++            // Only a fully staged selection reaches the watcher. Moving on the same
++            // volume is fast; the watcher still owns extraction and ROM registration.
++            try Task.checkCancellation()
++            for item in operations {
++                try manager.moveItem(at: item.staged, to: item.destination)
++                published.insert(item.id)
++            }
++            // Explicitly hand the fully staged set to the existing multi-file gate.
++            // The gate deduplicates watcher events; no dependency on a delayed or
++            // paused filesystem notification to notice the rename.
++            await directoryWatcher.submitForImport(operations.map { $0.destination })
++            for item in operations {
++                await FileCopyProgressTracker.shared.completeCopyOperation(
++                    operationId: item.id, success: true)
++            }
++        } catch {
++            let ready = operations.filter { published.contains($0.id) }.map { $0.destination }
++            if !ready.isEmpty { await directoryWatcher.submitForImport(ready) }
++            for item in operations {
++                if published.contains(item.id) {
++                    await FileCopyProgressTracker.shared.completeCopyOperation(
++                        operationId: item.id, success: true)
++                } else {
++                    await FileCopyProgressTracker.shared.completeCopyOperation(
++                        operationId: item.id, success: false, error: error)
++                }
++            }
++            ELOG("Z import staging failed: \(error.localizedDescription)")
++            throw error
+         }
+     }
+ 
+diff --git a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Menus.swift b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Menus.swift
+index 5ebe5a3e6e666fc579a5af875869c5e193145bd1..2e7c191450d7ef72a42c09e09e4155bda3e46042 100644
+--- a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Menus.swift
++++ b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Menus.swift
+@@ -79,6 +79,38 @@ extension PVEmulatorViewController {
+         }
+     }
+ 
++    #if os(iOS)
++    /// The Z skin's MODE button opens the advertised pad modes while emulation is paused.
++    @MainActor
++    func showZPlayStationControllerModeMenu() {
++        guard core.isOn, !isShowingMenu, presentedViewController == nil else { return }
++        guard let configurable = core as? any PortDeviceConfigurable,
++              let firstPort = configurable.controllerPortDescriptors.first else {
++            showMenu(nil)
++            return
++        }
++        let choices = ZPlayStationCompatibilityPolicy.controllerChoices(firstPort)
++        guard !choices.isEmpty else {
++            showMenu(nil)
++            return
++        }
++        enableControllerInput(true)
++        isShowingMenu = true
++        var actions = choices.map { descriptor in
++            PVAlertAction(descriptor.name) { [weak self] in
++                guard let self else { return }
++                configurable.setDeviceType(descriptor.deviceType, forPort: 0)
++                self.hideMenu()
++            }
++        }
++        let current = configurable.currentDeviceType(forPort: 0)
++        let preferred = choices.firstIndex { $0.deviceType == current }.map { actions[$0].id }
++        actions.append(.cancel("Отмена") { [weak self] in self?.hideMenu() })
++        present(PVAlert(title: "Режим контроллера", style: .actionSheet,
++                        actions: actions, preferredActionID: preferred))
++    }
++    #endif
++
+     @objc public func showSpeedMenu() {
+         var actions = GameSpeed.allCases.map { speed in
+             PVAlertAction(speed.description) {
 diff --git a/PVUI/Sources/PVUIBase/Resources/DefaultSkins/Z-DualShock.deltaskin/info.json b/PVUI/Sources/PVUIBase/Resources/DefaultSkins/Z-DualShock.deltaskin/info.json
 new file mode 100644
 index 0000000000000000000000000000000000000000..3b24618d7cdc7c7fd70c7a5db8c900ae6fb2658f
@@ -5443,12 +6431,59 @@ F`hT&+Nap|m
 literal 0
 HcmV?d00001
 
+diff --git a/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/Models/DeltaSkinInputHandler.swift b/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/Models/DeltaSkinInputHandler.swift
+index 713117d1750af0ee3f9e9477126ba2efee783376..e1a2defa94e15b6d3ed6bbd10abb692250180096 100644
+--- a/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/Models/DeltaSkinInputHandler.swift
++++ b/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/Models/DeltaSkinInputHandler.swift
+@@ -581,6 +581,13 @@ open class DeltaSkinInputHandler: ObservableObject {
+     /// Forwarded as an "analogMode" button press so core-specific normalization tables handle it.
+     private func toggleAnalogButtonPressed() {
+         DLOG("ToggleAnalog button pressed")
++        #if os(iOS)
++        if Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true,
++           let controller = emulatorController as? PVEmulatorViewController {
++            Task { @MainActor in controller.showZPlayStationControllerModeMenu() }
++            return
++        }
++        #endif
+         forwardButtonPress("analogMode", isPressed: true)
+         // Momentary press — release immediately so the core registers the toggle edge
+         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+diff --git a/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/SkinKitSetup.swift b/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/SkinKitSetup.swift
+index 3503c9ec5f305c5241005cbbfb64be960011b897..43b4049f8b04a8dabc85645288d67f4d77c8f1bc 100644
+--- a/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/SkinKitSetup.swift
++++ b/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/SkinKitSetup.swift
+@@ -120,6 +120,24 @@ public enum SkinKitSetup {
+         return deltaSkins + manicSkins
+     }
+ 
++    /// Install the Z controller as the initial system pick for both PlayStations.
++    /// This is intentionally a one-time default; later player selections are respected.
++    @MainActor
++    public static func prepareZControllerDefaults() {
++        guard Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true else { return }
++        let defaults = UserDefaults.standard
++        guard !defaults.bool(forKey: "ZControllerDefaultsInstalled") else { return }
++        Defaults[.skinMode] = .always
++        let selection = DeltaSkinSelectionManager.shared
++        for system in [SystemIdentifier.PSX, SystemIdentifier.PS2] {
++            for orientation in [SkinOrientation.portrait, SkinOrientation.landscape] {
++                selection.setSkin("org.z-emulator.skin.psx.dualshock", for: system,
++                                  orientation: orientation, scope: .system)
++            }
++        }
++        defaults.set(true, forKey: "ZControllerDefaultsInstalled")
++    }
++
+     // MARK: - Rendering and input
+ 
+     private static func configureRendering() {
 diff --git a/PVUI/Tests/PVSwiftUITests/ZGenreTests.swift b/PVUI/Tests/PVSwiftUITests/ZGenreTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..7d8eee33a905044b698d95f4bbfd8dd2fd2de4ec
+index 0000000000000000000000000000000000000000..2a6be4b0c4e58964c0bb65b1b61112a822af4977
 --- /dev/null
 +++ b/PVUI/Tests/PVSwiftUITests/ZGenreTests.swift
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,27 @@
 +#if os(iOS)
 +import XCTest
 +@testable import PVSwiftUI
@@ -5461,6 +6496,10 @@ index 0000000000000000000000000000000000000000..7d8eee33a905044b698d95f4bbfd8dd2
 +        XCTAssertEqual(ZGenre.category(for: "Role-Playing"), .rolePlaying)
 +        XCTAssertEqual(ZGenre.category(for: "Adventure"), .adventure)
 +        XCTAssertEqual(ZGenre.category(for: nil), .other)
++        XCTAssertEqual(ZGenre.category(for: nil, title: "Gran Turismo 4"), .racing)
++        XCTAssertEqual(ZGenre.category(for: "Action", title: "Grand Theft Auto: San Andreas"), .openWorld)
++        XCTAssertEqual(ZGenre.category(for: nil, title: "FIFA 09"), .sports)
++        XCTAssertEqual(ZGenre.category(for: nil, title: "Some Unknown Game"), .other)
 +    }
 +
 +    func testTowerHeightBoundedAndMonotonic() {
@@ -19976,6 +21015,180 @@ index 0000000000000000000000000000000000000000..2a9d33af64205db58273feae72990582
 +        shade=int(18+38*lit+15*(1-rr)+dots)
 +        pixels[xx,yy]=(shade,shade+2,shade+7,min(255,int((1-rr)*size*1.5)))
 +im.save(DEST/"stick.png",optimize=True)
+diff --git a/Scripts/z-emulator/test_import_probe.py b/Scripts/z-emulator/test_import_probe.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..652aff41155d425f1458214010dd03cf3bea443f
+--- /dev/null
++++ b/Scripts/z-emulator/test_import_probe.py
+@@ -0,0 +1,73 @@
++"""Synthetic (non-game) ISO fixtures exercise the real disc probe on a Mac."""
++import pathlib
++import shutil
++import struct
++import subprocess
++import tempfile
++import unittest
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++PROBE = ROOT / "PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZPlayStationDiscProbe.swift"
++
++def fake_disc(path, boot, stride=2048, offset=0):
++    image = bytearray(stride * 22)
++    pvd = 16 * stride + offset
++    image[pvd:pvd+7] = b"\x01CD001\x01"
++    image[pvd+156] = 34
++    struct.pack_into("<I", image, pvd+158, 18)
++    struct.pack_into("<I", image, pvd+166, 2048)
++    directory = 18 * stride + offset
++    name = b"SYSTEM.CNF;1"
++    config = (boot + " = cdrom0:\\\\TEST_000.00;1\r\n").encode()
++    image[directory] = 33 + len(name) + (len(name) % 2 == 0)
++    struct.pack_into("<I", image, directory+2, 20)
++    struct.pack_into("<I", image, directory+10, len(config))
++    image[directory+32] = len(name)
++    image[directory+33:directory+33+len(name)] = name
++    start = 20*stride+offset
++    image[start:start+len(config)] = config
++    path.write_bytes(image)
++
++class ImportRegressionTests(unittest.TestCase):
++    def test_rar_is_wired_and_streamed(self):
++        importer = (ROOT / "PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift").read_text()
++        backend = (ROOT / "PVArchiving/Sources/PVArchiving/Backends/RarBackend.swift").read_text()
++        self.assertIn(".rar: RarExtractor()", importer)
++        self.assertNotIn("RAR extraction is not currently supported", importer)
++        self.assertIn("archive.extract(entry, handler:", backend)
++        self.assertNotIn("let data = try archive.extract(entry)", backend)
++        self.assertIn("written == entry.uncompressedSize", backend)
++
++    def test_picker_publishes_and_reports(self):
++        controller = (ROOT / "PVUI/Sources/PVUIBase/Game Library/PVGameLibraryUpdatesController.swift").read_text()
++        shelf = (ROOT / "PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift").read_text()
++        self.assertIn("await directoryWatcher.submitForImport(operations.map", controller)
++        self.assertIn("await completion?(.failure(error))", controller)
++        self.assertIn("guard !games.isEmpty else { return }", shelf)
++        self.assertIn("library.hasLoadedAllGames", shelf)
++
++    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler unavailable on this host")
++    def test_real_swift_probe(self):
++        with tempfile.TemporaryDirectory() as folder:
++            d = pathlib.Path(folder)
++            probe = PROBE.read_text().replace("import PVSystems", "")
++            # The stub contains only the two system enum cases; all parsing code is unchanged.
++            source = probe + '\nenum SystemIdentifier: String { case PSX, PS2 }\nprint(ZPlayStationDiscProbe.identify(URL(fileURLWithPath: CommandLine.arguments[1]))?.rawValue ?? "unknown")\n'
++            (d / "main.swift").write_text(source)
++            subprocess.run(["swiftc", str(d / "main.swift"), "-o", str(d / "probe")], check=True)
++            for stem, boot, expected, stride, offset in [
++                ("ps2.iso", "BOOT2", "PS2", 2048, 0),
++                ("ps1.iso", "BOOT", "PSX", 2048, 0),
++                ("raw.bin", "BOOT", "PSX", 2352, 24),
++                ("unknown.iso", "UNRELATED", "unknown", 2048, 0)
++            ]:
++                disk = d / stem
++                fake_disc(disk, boot, stride, offset)
++                self.assertEqual(subprocess.check_output([str(d/"probe"), str(disk)], text=True).strip(), expected)
++            (d/"track.cue").write_text('FILE "raw.bin" BINARY\n  TRACK 01 MODE2/2352\n')
++            self.assertEqual(subprocess.check_output([str(d/"probe"), str(d/"track.cue")], text=True).strip(), "PSX")
++            (d/"bad.iso").write_bytes(b"not a disc")
++            self.assertEqual(subprocess.check_output([str(d/"probe"), str(d/"bad.iso")], text=True).strip(), "unknown")
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/Scripts/z-emulator/test_verify_ipa.py b/Scripts/z-emulator/test_verify_ipa.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7955f2d1baa396fe792187234caec9a3cd1c35de
+--- /dev/null
++++ b/Scripts/z-emulator/test_verify_ipa.py
+@@ -0,0 +1,89 @@
++"""Synthetic fixtures test structural validation, not emulator runtime."""
++import plistlib
++from tempfile import TemporaryDirectory
++from pathlib import Path
++import struct
++import unittest
++import zipfile
++from verify_ipa import PS1, PS2, LIBRETRO_REQUIRED, check_ipa, verify_device_macho
++
++def make_macho(*, cpu=0x0100000C, platform=2, core=False, exports=LIBRETRO_REQUIRED):
++    build = struct.pack("<6I", 0x32, 24, platform, 17<<16, 27<<16, 0)
++    if not core:
++        header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 2, 1, len(build), 0, 0)
++        return header + build + bytes(65536)
++    names = bytearray(b"\0")
++    table = bytearray()
++    for symbol in sorted(exports):
++        index = len(names); names.extend(symbol.encode() + b"\0")
++        table.extend(struct.pack("<IBBHQ", index, 0x0F, 1, 0, 0x1000))
++    symoff = 32 + len(build) + 24
++    stroff = symoff + len(table)
++    symbols = struct.pack("<6I", 2, 24, symoff, len(exports), stroff, len(names))
++    header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 6, 2, len(build)+len(symbols), 0, 0)
++    return header + build + symbols + table + names + bytes(65536)
++
++class VerifyIPATests(unittest.TestCase):
++    def fixture(self, root, *, cores=PS1 | PS2, platform="iPhoneOS", cpu=0x0100000C,
++                marker=True, binary_platform=2, exports=LIBRETRO_REQUIRED, core_is_executable=False):
++        archive = Path(root) / "fixture.ipa"
++        app = "Payload/ZEmulator.app/"
++        executable = make_macho(cpu=cpu, platform=binary_platform)
++        dylib = make_macho(cpu=cpu, platform=binary_platform, core=not core_is_executable, exports=exports)
++        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
++            info={"CFBundleDisplayName":"З","CFBundleIdentifier":"org.z-emulator.app",
++                  "PVAppType":"standard","PVZEmulator":marker,"CFBundleExecutable":"ZEmulator",
++                  "CFBundleSupportedPlatforms":[platform]}
++            z.writestr(app+"Info.plist", plistlib.dumps(info))
++            z.writestr(app+"ZEmulator", executable)
++            for framework in cores:
++                base=app+"Frameworks/"+framework+"/"
++                z.writestr(base+"Info.plist",plistlib.dumps({"CFBundleExecutable":"core"}))
++                z.writestr(base+"core", dylib)
++        return archive
++
++    def test_full_package(self):
++        with TemporaryDirectory() as d:
++            check_ipa(self.fixture(d))
++
++    def test_missing_core(self):
++        with TemporaryDirectory() as d:
++            with self.assertRaises(AssertionError): check_ipa(self.fixture(d, cores=PS1 | (PS2-{"play.libretro.framework"})))
++
++    def test_simulator_plist_rejected(self):
++        with TemporaryDirectory() as d:
++            with self.assertRaises(AssertionError): check_ipa(self.fixture(d, platform="iPhoneSimulator"))
++
++    def test_simulator_binary_with_device_plist_rejected(self):
++        with TemporaryDirectory() as d:
++            with self.assertRaises(AssertionError): check_ipa(self.fixture(d, binary_platform=7))
++
++    def test_wrong_cpu_rejected(self):
++        with TemporaryDirectory() as d:
++            with self.assertRaises(AssertionError): check_ipa(self.fixture(d, cpu=0x01000007))
++
++    def test_wrong_target_rejected(self):
++        with TemporaryDirectory() as d:
++            with self.assertRaises(AssertionError): check_ipa(self.fixture(d, marker=False))
++
++    def test_missing_entry_point_rejected(self):
++        with TemporaryDirectory() as d:
++            with self.assertRaisesRegex(AssertionError, "_retro_load_game"):
++                check_ipa(self.fixture(d, exports=LIBRETRO_REQUIRED-{"_retro_load_game"}))
++
++    def test_executable_renamed_as_core_rejected(self):
++        with TemporaryDirectory() as d:
++            with self.assertRaises(AssertionError): check_ipa(self.fixture(d, core_is_executable=True))
++
++    def test_universal_core_arm64_slice(self):
++        thin = make_macho(core=True)
++        offset = 4096
++        header = struct.pack(">7I", 0xCAFEBABE, 1, 0x0100000C, 0, offset, len(thin), 12)
++        verify_device_macho(header + bytes(offset-len(header)) + thin, core=True)
++
++    def test_bad_universal_bounds(self):
++        blob = struct.pack(">7I", 0xCAFEBABE, 1, 0x0100000C, 0, 4096, 99999, 12)+bytes(32)
++        with self.assertRaises(AssertionError): verify_device_macho(blob, core=True)
++
++if __name__=="__main__":
++    unittest.main()
 diff --git a/Scripts/z-emulator/validate_source.py b/Scripts/z-emulator/validate_source.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..f00bc3486f56dc601af4ecdce4f737012009f77b
@@ -20421,600 +21634,3 @@ index 046a16d78b4e318b3e60ea26664e8387484a3f24..94a46b2166900beedaef8787cc94a0ea
          if catalyst.isEnabled { return [.catalyst] }
          return catalog.filter(\.isEnabled)
      }
-diff --git a/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/SkinKitSetup.swift b/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/SkinKitSetup.swift
-index 3503c9ec5f305c5241005cbbfb64be960011b897..43b4049f8b04a8dabc85645288d67f4d77c8f1bc 100644
---- a/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/SkinKitSetup.swift
-+++ b/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/SkinKitSetup.swift
-@@ -118,6 +118,24 @@
-         let deltaSkins = Bundle.module.urls(forResourcesWithExtension: "deltaskin", subdirectory: "DefaultSkins") ?? []
-         let manicSkins = Bundle.module.urls(forResourcesWithExtension: "manicskin", subdirectory: "DefaultSkins") ?? []
-         return deltaSkins + manicSkins
-+    }
-+
-+    /// Install the Z controller as the initial system pick for both PlayStations.
-+    /// This is intentionally a one-time default; later player selections are respected.
-+    @MainActor
-+    public static func prepareZControllerDefaults() {
-+        guard Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true else { return }
-+        let defaults = UserDefaults.standard
-+        guard !defaults.bool(forKey: "ZControllerDefaultsInstalled") else { return }
-+        Defaults[.skinMode] = .always
-+        let selection = DeltaSkinSelectionManager.shared
-+        for system in [SystemIdentifier.PSX, SystemIdentifier.PS2] {
-+            for orientation in [SkinOrientation.portrait, SkinOrientation.landscape] {
-+                selection.setSkin("org.z-emulator.skin.psx.dualshock", for: system,
-+                                  orientation: orientation, scope: .system)
-+            }
-+        }
-+        defaults.set(true, forKey: "ZControllerDefaultsInstalled")
-     }
- 
-     // MARK: - Rendering and input
-diff --git a/Scripts/z-emulator/test_verify_ipa.py b/Scripts/z-emulator/test_verify_ipa.py
-new file mode 100644
-index 0000000000000000000000000000000000000000..7955f2d1baa396fe792187234caec9a3cd1c35de
---- /dev/null
-+++ b/Scripts/z-emulator/test_verify_ipa.py
-@@ -0,0 +1,89 @@
-+"""Synthetic fixtures test structural validation, not emulator runtime."""
-+import plistlib
-+from tempfile import TemporaryDirectory
-+from pathlib import Path
-+import struct
-+import unittest
-+import zipfile
-+from verify_ipa import PS1, PS2, LIBRETRO_REQUIRED, check_ipa, verify_device_macho
-+
-+def make_macho(*, cpu=0x0100000C, platform=2, core=False, exports=LIBRETRO_REQUIRED):
-+    build = struct.pack("<6I", 0x32, 24, platform, 17<<16, 27<<16, 0)
-+    if not core:
-+        header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 2, 1, len(build), 0, 0)
-+        return header + build + bytes(65536)
-+    names = bytearray(b"\0")
-+    table = bytearray()
-+    for symbol in sorted(exports):
-+        index = len(names); names.extend(symbol.encode() + b"\0")
-+        table.extend(struct.pack("<IBBHQ", index, 0x0F, 1, 0, 0x1000))
-+    symoff = 32 + len(build) + 24
-+    stroff = symoff + len(table)
-+    symbols = struct.pack("<6I", 2, 24, symoff, len(exports), stroff, len(names))
-+    header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 6, 2, len(build)+len(symbols), 0, 0)
-+    return header + build + symbols + table + names + bytes(65536)
-+
-+class VerifyIPATests(unittest.TestCase):
-+    def fixture(self, root, *, cores=PS1 | PS2, platform="iPhoneOS", cpu=0x0100000C,
-+                marker=True, binary_platform=2, exports=LIBRETRO_REQUIRED, core_is_executable=False):
-+        archive = Path(root) / "fixture.ipa"
-+        app = "Payload/ZEmulator.app/"
-+        executable = make_macho(cpu=cpu, platform=binary_platform)
-+        dylib = make_macho(cpu=cpu, platform=binary_platform, core=not core_is_executable, exports=exports)
-+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
-+            info={"CFBundleDisplayName":"З","CFBundleIdentifier":"org.z-emulator.app",
-+                  "PVAppType":"standard","PVZEmulator":marker,"CFBundleExecutable":"ZEmulator",
-+                  "CFBundleSupportedPlatforms":[platform]}
-+            z.writestr(app+"Info.plist", plistlib.dumps(info))
-+            z.writestr(app+"ZEmulator", executable)
-+            for framework in cores:
-+                base=app+"Frameworks/"+framework+"/"
-+                z.writestr(base+"Info.plist",plistlib.dumps({"CFBundleExecutable":"core"}))
-+                z.writestr(base+"core", dylib)
-+        return archive
-+
-+    def test_full_package(self):
-+        with TemporaryDirectory() as d:
-+            check_ipa(self.fixture(d))
-+
-+    def test_missing_core(self):
-+        with TemporaryDirectory() as d:
-+            with self.assertRaises(AssertionError): check_ipa(self.fixture(d, cores=PS1 | (PS2-{"play.libretro.framework"})))
-+
-+    def test_simulator_plist_rejected(self):
-+        with TemporaryDirectory() as d:
-+            with self.assertRaises(AssertionError): check_ipa(self.fixture(d, platform="iPhoneSimulator"))
-+
-+    def test_simulator_binary_with_device_plist_rejected(self):
-+        with TemporaryDirectory() as d:
-+            with self.assertRaises(AssertionError): check_ipa(self.fixture(d, binary_platform=7))
-+
-+    def test_wrong_cpu_rejected(self):
-+        with TemporaryDirectory() as d:
-+            with self.assertRaises(AssertionError): check_ipa(self.fixture(d, cpu=0x01000007))
-+
-+    def test_wrong_target_rejected(self):
-+        with TemporaryDirectory() as d:
-+            with self.assertRaises(AssertionError): check_ipa(self.fixture(d, marker=False))
-+
-+    def test_missing_entry_point_rejected(self):
-+        with TemporaryDirectory() as d:
-+            with self.assertRaisesRegex(AssertionError, "_retro_load_game"):
-+                check_ipa(self.fixture(d, exports=LIBRETRO_REQUIRED-{"_retro_load_game"}))
-+
-+    def test_executable_renamed_as_core_rejected(self):
-+        with TemporaryDirectory() as d:
-+            with self.assertRaises(AssertionError): check_ipa(self.fixture(d, core_is_executable=True))
-+
-+    def test_universal_core_arm64_slice(self):
-+        thin = make_macho(core=True)
-+        offset = 4096
-+        header = struct.pack(">7I", 0xCAFEBABE, 1, 0x0100000C, 0, offset, len(thin), 12)
-+        verify_device_macho(header + bytes(offset-len(header)) + thin, core=True)
-+
-+    def test_bad_universal_bounds(self):
-+        blob = struct.pack(">7I", 0xCAFEBABE, 1, 0x0100000C, 0, 4096, 99999, 12)+bytes(32)
-+        with self.assertRaises(AssertionError): verify_device_macho(blob, core=True)
-+
-+if __name__=="__main__":
-+    unittest.main()
-diff --git a/PVUI/Sources/PVUIBase/ArtworkLoader.swift b/PVUI/Sources/PVUIBase/ArtworkLoader.swift
-index dd5a4ad714e8403a01509de5c52d53a2715592f0..f7d43823dd29190b5ea5de243a4000057903d07a 100644
---- a/PVUI/Sources/PVUIBase/ArtworkLoader.swift
-+++ b/PVUI/Sources/PVUIBase/ArtworkLoader.swift
-@@ -34,18 +34,40 @@
-     /// Notifies views that artwork was cached for the given game IDs so they can retry loading.
-     public func notifyArtworkAvailable(gameIds: Set<String>) {
-         guard !gameIds.isEmpty else { return }
--        // Clear memo caches so the next load hits disk.
--        // gameIds may contain md5Hash values (from sync/import notifications)
--        // or UUID-based game IDs. Clear both lookup caches to be safe.
-+        // Notifications can contain the Realm MD5 primary key while artwork tasks
-+        // use the game UUID. Resolve both identities before cancelling any old load.
-+        var resolvedIDs = gameIds
-+        let realm = RomDatabase.sharedInstance.realm
-         for id in gameIds {
-+            for key in [id, id.uppercased(), id.lowercased()] {
-+                if let game = realm.object(ofType: PVGame.self, forPrimaryKey: key) {
-+                    resolvedIDs.insert(game.id)
-+                    resolvedIDs.insert(game.md5Hash)
-+                    break
-+                }
-+            }
-+        }
-+        for id in resolvedIDs {
-             clearLocalURLCache(forGameId: id)
-             cancelLoading(for: id)
-         }
--        artworkBecameAvailable.send(gameIds)
--    }
--
--    /// Active loading tasks by game ID to prevent duplicate loads
--    private var loadingTasks: [String: Task<UIImage?, Error>] = [:]
-+        artworkBecameAvailable.send(resolvedIDs)
-+    }
-+
-+    /// A cover URL can change while an older request for the same game is in flight.
-+    private struct LoadingKey: Hashable {
-+        let gameId: String
-+        let artworkURL: String
-+        let budget: String
-+        let pixelate: Bool
-+    }
-+
-+    private struct LoadingEntry {
-+        let generation: UUID
-+        let task: Task<UIImage?, Error>
-+    }
-+
-+    private var loadingTasks: [LoadingKey: LoadingEntry] = [:]
- 
-     /// Recently accessed game IDs to prioritize caching
-     private var recentlyAccessedIds = Set<String>()
-@@ -92,7 +114,7 @@
-         pixelateSub = Task { @MainActor [weak self] in
-             for await _ in Defaults.updates(.pixelateLibraryArtwork, initial: false) {
-                 guard let self else { return }
--                for task in self.loadingTasks.values { task.cancel() }
-+                for entry in self.loadingTasks.values { entry.task.cancel() }
-                 self.loadingTasks.removeAll()
-                 self.artworkNeedsReload.send()
-             }
-@@ -130,12 +152,13 @@
-         // De-duplicate per (game, decode budget, mosaic mode) — a grid thumbnail
-         // request must not be satisfied by an in-flight detail-sized load, or vice versa.
-         let pixelate = Defaults[.pixelateLibraryArtwork]
--        let taskKey = Self.loadingTaskKey(gameId: gameId, target: downsampleTarget, pixelate: pixelate)
-+        let taskKey = LoadingKey(gameId: gameId, artworkURL: artworkURL,
-+                                 budget: "\(downsampleTarget.rawValue)", pixelate: pixelate)
- 
-         // If there's already a task loading this artwork, join it
-         if let existingTask = loadingTasks[taskKey] {
-             do {
--                return try await existingTask.value
-+                return try await existingTask.task.value
-             } catch {
-                 DLOG("Error loading artwork for \(gameTitle): \(error.localizedDescription)")
-                 return nil
-@@ -143,42 +166,41 @@
-         }
- 
-         // Create a new loading task — fetch image off main thread via detached task
-+        let generation = UUID()
-         let loadingTask = Task(priority: priority) {
-             try Task.checkCancellation()
--
--            // Run the actual disk I/O off the MainActor to avoid blocking UI
--            let image = try await Task.detached(priority: priority) {
-+            // Detached decoding must be cancelled explicitly when the cached request is invalidated.
-+            let worker = Task.detached(priority: priority) {
-                 try Task.checkCancellation()
-                 let image = await PVMediaCache.shareInstance().image(forKey: artworkURL, downsampleTo: downsampleTarget)
-+                try Task.checkCancellation()
-                 guard pixelate, let image else { return image }
-                 return ArtworkMosaic.pixellate(image) ?? image
--            }.value
--
-+            }
-+            let image = try await withTaskCancellationHandler {
-+                try await worker.value
-+            } onCancel: {
-+                worker.cancel()
-+            }
-+            try Task.checkCancellation()
-             return image
-         }
- 
--        // Store the task
--        loadingTasks[taskKey] = loadingTask
-+        loadingTasks[taskKey] = LoadingEntry(generation: generation, task: loadingTask)
-+        defer {
-+            // An invalidated old task must not remove the newer request stored for this key.
-+            if loadingTasks[taskKey]?.generation == generation { loadingTasks[taskKey] = nil }
-+        }
- 
-         do {
-             // Wait for the task to complete
-             let result = try await loadingTask.value
- 
--            // Remove the task from the dictionary
--            loadingTasks[taskKey] = nil
--
-             return result
-         } catch {
--            // Remove the task from the dictionary on error
--            loadingTasks[taskKey] = nil
-             DLOG("Error loading artwork for \(gameTitle): \(error.localizedDescription)")
-             return nil
-         }
--    }
--
--    /// Key for the in-flight-load dictionary: one entry per game, decode budget and mosaic mode.
--    private static func loadingTaskKey(gameId: String, target: ArtworkDownsampleTarget, pixelate: Bool) -> String {
--        "\(gameId)@\(target.rawValue)\(pixelate ? "#px" : "")"
-     }
- 
-     /// Legacy method for backward compatibility - extracts values on main thread
-@@ -220,18 +242,11 @@
-         }
-     }
- 
--    /// Cancel loading for a specific game.
--    ///
--    /// `loadingTasks` is keyed by game ID *and* decode budget, so every budget
--    /// must be cleared — indexing by the bare game ID would silently match
--    /// nothing and leak the entry.
-+    /// Cancel every in-flight URL and decode budget for this game.
-     public func cancelLoading(for gameId: String) {
--        for target in ArtworkDownsampleTarget.allCases {
--            for pixelate in [false, true] {
--                let key = Self.loadingTaskKey(gameId: gameId, target: target, pixelate: pixelate)
--                loadingTasks[key]?.cancel()
--                loadingTasks[key] = nil
--            }
-+        let keys = loadingTasks.keys.filter { $0.gameId.caseInsensitiveCompare(gameId) == .orderedSame }
-+        for key in keys {
-+            loadingTasks.removeValue(forKey: key)?.task.cancel()
-         }
-     }
- 
-diff --git a/PVUI/Sources/PVUIBase/Game Library/PVGameLibraryUpdatesController.swift b/PVUI/Sources/PVUIBase/Game Library/PVGameLibraryUpdatesController.swift
-index d779ac55b32eacadd2ec954a7937dd8fd13ee34c..acefb48f2da4554d2382139141b8b553f493ab49 100644
---- a/PVUI/Sources/PVUIBase/Game Library/PVGameLibraryUpdatesController.swift	
-+++ b/PVUI/Sources/PVUIBase/Game Library/PVGameLibraryUpdatesController.swift	
-@@ -817,7 +817,93 @@
-     func handlePickedDocuments(_ urls: [URL]) {
-         // Start async file copying with progress tracking
-         Task {
--            await copyFilesToImports(urls: urls)
-+            if Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true {
-+                await copyZSelectionToImports(urls: urls)
-+            } else {
-+                await copyFilesToImports(urls: urls)
-+            }
-+        }
-+    }
-+
-+    /// Stage the complete Files selection before the watched import directory can see it.
-+    /// A CUE or M3U must not race ahead of its multi-gigabyte track. Keep the original
-+    /// names together and never overwrite an existing import or the user's source.
-+    private func copyZSelectionToImports(urls: [URL]) async {
-+        guard !urls.isEmpty else { return }
-+        let manager = FileManager.default
-+        let destinationRoot = Paths.romsImportPath
-+        let stageRoot = manager.temporaryDirectory
-+            .appendingPathComponent("z-stage-\(UUID().uuidString)", isDirectory: true)
-+        var operations: [(source: URL, staged: URL, destination: URL, id: UUID)] = []
-+        var published = Set<UUID>()
-+        defer { try? manager.removeItem(at: stageRoot) }
-+
-+        for source in urls {
-+            let destination = destinationRoot.appendingPathComponent(source.lastPathComponent)
-+            let staged = stageRoot.appendingPathComponent(source.lastPathComponent)
-+            let scoped = source.startAccessingSecurityScopedResource()
-+            let id = await FileCopyProgressTracker.shared.startCopyOperation(sourceURL: source,
-+                                                                             destinationURL: destination)
-+            if scoped { source.stopAccessingSecurityScopedResource() }
-+            operations.append((source, staged, destination, id))
-+        }
-+
-+        do {
-+            try manager.createDirectory(at: destinationRoot, withIntermediateDirectories: true)
-+            try manager.createDirectory(at: stageRoot, withIntermediateDirectories: false)
-+            var filenames = Set<String>()
-+            for item in operations {
-+                let normalized = item.destination.lastPathComponent.lowercased()
-+                guard filenames.insert(normalized).inserted,
-+                      !manager.fileExists(atPath: item.destination.path) else {
-+                    throw NSError(domain: "ZImport", code: 1,
-+                                  userInfo: [NSLocalizedDescriptionKey:
-+                                    "Файл \(item.destination.lastPathComponent) уже есть среди импортируемых. Дождись завершения импорта."])
-+                }
-+            }
-+            for item in operations {
-+                try Task.checkCancellation()
-+                let scoped = item.source.startAccessingSecurityScopedResource()
-+                defer { if scoped { item.source.stopAccessingSecurityScopedResource() } }
-+                await FileCopyProgressTracker.shared.updateProgress(
-+                    operationId: item.id, copiedBytes: 0, status: .copying)
-+                // File providers (including iCloud) may need a coordinated download.
-+                let coordinator = NSFileCoordinator()
-+                var coordinationError: NSError?
-+                var copyError: Error?
-+                coordinator.coordinate(readingItemAt: item.source, options: .withoutChanges,
-+                                       error: &coordinationError) { readingURL in
-+                    do { try manager.copyItem(at: readingURL, to: item.staged) }
-+                    catch { copyError = error }
-+                }
-+                if let coordinationError { throw coordinationError }
-+                if let copyError { throw copyError }
-+                guard manager.fileExists(atPath: item.staged.path) else {
-+                    throw CocoaError(.fileReadUnknown)
-+                }
-+            }
-+            // Only a fully staged selection reaches the watcher. Moving on the same
-+            // volume is fast; the watcher still owns extraction and ROM registration.
-+            try Task.checkCancellation()
-+            for item in operations {
-+                try manager.moveItem(at: item.staged, to: item.destination)
-+                published.insert(item.id)
-+            }
-+            for item in operations {
-+                await FileCopyProgressTracker.shared.completeCopyOperation(
-+                    operationId: item.id, success: true)
-+            }
-+        } catch {
-+            for item in operations {
-+                if published.contains(item.id) {
-+                    await FileCopyProgressTracker.shared.completeCopyOperation(
-+                        operationId: item.id, success: true)
-+                } else {
-+                    await FileCopyProgressTracker.shared.completeCopyOperation(
-+                        operationId: item.id, success: false, error: error)
-+                }
-+            }
-+            ELOG("Z import staging failed: \(error.localizedDescription)")
-         }
-     }
- 
-diff --git a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift
-index 997d08a66fff074029387bd46dc4a9dccc88758b..cf0948948a02b6648b44539b4b6350d9869ef738 100644
---- a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift
-+++ b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift
-@@ -49,14 +49,14 @@
-             case "cross", "x", "✕": self = .cross
-             case "square", "y", "□": self = .square
-             case "l1", "l", "lb": self = .l1
--            case "l2", "l2", "lb": self = .l2
--            case "l3", "l3", "lb": self = .l3
-+            case "l2": self = .l2
-+            case "l3": self = .l3
-             case "r1", "r", "rb": self = .r1
--            case "r2", "r2", "rb": self = .r2
--            case "r3", "r3", "rb": self = .r3
-+            case "r2": self = .r2
-+            case "r3": self = .r3
-             case "start": self = .start
-             case "select": self = .select
--            case "analogMode": self = .analogMode
-+            case "analogmode": self = .analogMode
-             case "leftanalogup": self = .leftAnalogUp
-             case "leftanalogdown": self = .leftAnalogDown
-             case "leftanalogleft": self = .leftAnalogLeft
-diff --git a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPSXButton.swift b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPSXButton.swift
-index 7aa795176a0b3d0a9c6498c51166dbae3e59b373..1cf6fdd6ff6331b91540c07bec906479241702bc 100644
---- a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPSXButton.swift
-+++ b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPSXButton.swift
-@@ -49,11 +49,11 @@
-             case "cross", "x", "✕": self = .cross
-             case "square", "y", "□": self = .square
-             case "l1", "l", "lb": self = .l1
--            case "l2", "l2", "lb": self = .l2
--            case "l3", "l3", "lb": self = .l3
-+            case "l2": self = .l2
-+            case "l3": self = .l3
-             case "r1", "r", "rb": self = .r1
--            case "r2", "r2", "rb": self = .r2
--            case "r3", "r3", "rb": self = .r3
-+            case "r2": self = .r2
-+            case "r3": self = .r3
-             case "start": self = .start
-             case "select": self = .select
-             case "analogmode": self = .analogMode
-@@ -65,8 +65,8 @@
-             case "rightanalogdown": self = .rightAnalogDown
-             case "rightanalogleft": self = .rightAnalogLeft
-             case "rightanalogright": self = .rightAnalogRight
--            case "leftAnalog": self = .leftAnalog
--            case "rightAnalog": self = .rightAnalog
-+            case "leftanalog": self = .leftAnalog
-+            case "rightanalog": self = .rightAnalog
-             case "count": self = .count
-             default: self = .up
-         }
-diff --git a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/ZPlayStationCompatibilityPolicy.swift b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/ZPlayStationCompatibilityPolicy.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..a19c43463769e12fc64972cc25e99bb6e0db167f
---- /dev/null
-+++ b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/ZPlayStationCompatibilityPolicy.swift
-@@ -0,0 +1,32 @@
-+import Foundation
-+
-+/// Only select controller IDs and resolution values actually advertised by the running core.
-+public enum ZPlayStationCompatibilityPolicy {
-+    public static func controllerChoices(_ descriptors: [PortDeviceDescriptor]) -> [PortDeviceDescriptor] {
-+        descriptors.filter {
-+            let base = $0.deviceType & LibretroDeviceType.deviceMask
-+            return base == LibretroDeviceType.joypad.rawValue || base == LibretroDeviceType.analog.rawValue
-+        }
-+    }
-+
-+    public static func preferredAnalogDevice(_ descriptors: [PortDeviceDescriptor]) -> UInt? {
-+        let choices = controllerChoices(descriptors)
-+        // A DualShock may be a subclass of JOYPAD, not RETRO_DEVICE_ANALOG.
-+        if let dualShock = choices.first(where: {
-+            $0.name.lowercased().filter { $0.isLetter || $0.isNumber }.contains("dualshock")
-+        }) { return dualShock.deviceType }
-+        if let analog = choices.first(where: {
-+            let name = $0.name.lowercased()
-+            return name.contains("dual analog") || name.contains("analog controller") ||
-+                   name.contains("retropad with analog") ||
-+                   ($0.deviceType & LibretroDeviceType.deviceMask) == LibretroDeviceType.analog.rawValue
-+        }) { return analog.deviceType }
-+        return nil
-+    }
-+
-+    public static func resolutionChoice(_ choices: [String], upscale: Bool) -> String? {
-+        let prefix = upscale ? "2x" : "1x"
-+        // Includes 1x(native), 1x Native (PS2), 2x and 2x Native labels.
-+        return choices.first { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix(prefix) }
-+    }
-+}
-diff --git a/PVCoreBridge/Tests/PVCoreBridgeTests/ZPlayStationCompatibilityPolicyTests.swift b/PVCoreBridge/Tests/PVCoreBridgeTests/ZPlayStationCompatibilityPolicyTests.swift
-new file mode 100644
-index 0000000000000000000000000000000000000000..2bef53d8292a901ff60efd085267ef9c9e9da63e
---- /dev/null
-+++ b/PVCoreBridge/Tests/PVCoreBridgeTests/ZPlayStationCompatibilityPolicyTests.swift
-@@ -0,0 +1,34 @@
-+import XCTest
-+@testable import PVCoreBridge
-+
-+final class ZPlayStationCompatibilityPolicyTests: XCTestCase {
-+    func testPlayStationButtonTokensRoundTrip() {
-+        XCTAssertEqual(PVPS2Button("analogMode"), .analogMode)
-+        XCTAssertEqual(PVPS2Button("ANALOGMODE"), .analogMode)
-+        XCTAssertEqual(PVPSXButton("leftAnalog"), .leftAnalog)
-+        XCTAssertEqual(PVPSXButton("rightAnalog"), .rightAnalog)
-+        XCTAssertEqual(PVPSXButton("L2"), .l2)
-+        XCTAssertEqual(PVPS2Button("R3"), .r3)
-+    }
-+    func testDualShockSubclassPreferredOverGenericAnalog() {
-+        let options = [
-+            PortDeviceDescriptor(name: "Digital Controller", deviceType: 1),
-+            PortDeviceDescriptor(name: "Analog", deviceType: 5),
-+            PortDeviceDescriptor(name: "DualShock 2", deviceType: 513)
-+        ]
-+        XCTAssertEqual(ZPlayStationCompatibilityPolicy.preferredAnalogDevice(options), 513)
-+    }
-+    func testDoesNotSelectLightGunOrInventAnalogDevice() {
-+        let options = [
-+            PortDeviceDescriptor(name: "Digital Controller", deviceType: 1),
-+            PortDeviceDescriptor(name: "Light Gun", deviceType: 4)
-+        ]
-+        XCTAssertNil(ZPlayStationCompatibilityPolicy.preferredAnalogDevice(options))
-+        XCTAssertEqual(ZPlayStationCompatibilityPolicy.controllerChoices(options).map(\.deviceType), [1])
-+    }
-+    func testResolutionUsesOnlyAdvertisedRawValues() {
-+        XCTAssertEqual(ZPlayStationCompatibilityPolicy.resolutionChoice(["1x(native)", "2x", "4x"], upscale: true), "2x")
-+        XCTAssertEqual(ZPlayStationCompatibilityPolicy.resolutionChoice(["1x Native (PS2)", "2x Native"], upscale: false), "1x Native (PS2)")
-+        XCTAssertNil(ZPlayStationCompatibilityPolicy.resolutionChoice(["Native", "4x"], upscale: true))
-+    }
-+}
-diff --git a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore+Scaling.swift b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore+Scaling.swift
-index 45c35565130317cd0f3cdfa9b665f25dae679931..45af4fae2707e8067208dce81664444745620040 100644
---- a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore+Scaling.swift
-+++ b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore+Scaling.swift
-@@ -179,13 +179,13 @@
-             pairs.append(("swanstation_GPU_WidescreenHack", "true"))
-             pairs.append(("swanstation_Display_AspectRatio", "16:9"))
-         }
--        if coreIdentifier.contains("psx_hw") || coreIdentifier.contains("mednafen_psx_hw") {
-+        if coreIdentifier.contains("psx_hw") || coreIdentifier.contains("psx.hw") || coreIdentifier.contains("mednafen_psx_hw") {
-             // Beetle PSX HW: key prefix is `beetle_psx_hw_` (see
-             // BeetlePSX/beetle-psx/libretro_options.h: `BEETLE_OPT(_o) ("beetle_psx_hw_" # _o)`
-             // when built with HAVE_HW). The previous `beetle_psx_widescreen_hack`
-             // was for the SOFTWARE core only.
-             pairs.append(("beetle_psx_hw_widescreen_hack", "enabled"))
--        } else if coreIdentifier.contains("beetle_psx") || coreIdentifier.contains("mednafen_psx") {
-+        } else if coreIdentifier.contains("beetle_psx") || coreIdentifier.contains("mednafen_psx") || coreIdentifier.contains("mednafen.psx") {
-             // Beetle PSX (software renderer) — no `_hw_` infix.
-             pairs.append(("beetle_psx_widescreen_hack", "enabled"))
-         }
-diff --git a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Menus.swift b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Menus.swift
-index 5ebe5a3e6e666fc579a5af875869c5e193145bd1..2e7c191450d7ef72a42c09e09e4155bda3e46042 100644
---- a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Menus.swift
-+++ b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Menus.swift
-@@ -79,6 +79,38 @@
-         }
-     }
- 
-+    #if os(iOS)
-+    /// The Z skin's MODE button opens the advertised pad modes while emulation is paused.
-+    @MainActor
-+    func showZPlayStationControllerModeMenu() {
-+        guard core.isOn, !isShowingMenu, presentedViewController == nil else { return }
-+        guard let configurable = core as? any PortDeviceConfigurable,
-+              let firstPort = configurable.controllerPortDescriptors.first else {
-+            showMenu(nil)
-+            return
-+        }
-+        let choices = ZPlayStationCompatibilityPolicy.controllerChoices(firstPort)
-+        guard !choices.isEmpty else {
-+            showMenu(nil)
-+            return
-+        }
-+        enableControllerInput(true)
-+        isShowingMenu = true
-+        var actions = choices.map { descriptor in
-+            PVAlertAction(descriptor.name) { [weak self] in
-+                guard let self else { return }
-+                configurable.setDeviceType(descriptor.deviceType, forPort: 0)
-+                self.hideMenu()
-+            }
-+        }
-+        let current = configurable.currentDeviceType(forPort: 0)
-+        let preferred = choices.firstIndex { $0.deviceType == current }.map { actions[$0].id }
-+        actions.append(.cancel("Отмена") { [weak self] in self?.hideMenu() })
-+        present(PVAlert(title: "Режим контроллера", style: .actionSheet,
-+                        actions: actions, preferredActionID: preferred))
-+    }
-+    #endif
-+
-     @objc public func showSpeedMenu() {
-         var actions = GameSpeed.allCases.map { speed in
-             PVAlertAction(speed.description) {
-diff --git a/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/Models/DeltaSkinInputHandler.swift b/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/Models/DeltaSkinInputHandler.swift
-index 713117d1750af0ee3f9e9477126ba2efee783376..e1a2defa94e15b6d3ed6bbd10abb692250180096 100644
---- a/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/Models/DeltaSkinInputHandler.swift
-+++ b/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/Models/DeltaSkinInputHandler.swift
-@@ -581,6 +581,13 @@
-     /// Forwarded as an "analogMode" button press so core-specific normalization tables handle it.
-     private func toggleAnalogButtonPressed() {
-         DLOG("ToggleAnalog button pressed")
-+        #if os(iOS)
-+        if Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true,
-+           let controller = emulatorController as? PVEmulatorViewController {
-+            Task { @MainActor in controller.showZPlayStationControllerModeMenu() }
-+            return
-+        }
-+        #endif
-         forwardButtonPress("analogMode", isPressed: true)
-         // Momentary press — release immediately so the core registers the toggle edge
-         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
