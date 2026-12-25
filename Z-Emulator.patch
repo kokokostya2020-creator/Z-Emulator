@@ -4156,7 +4156,7 @@ index 78fb3de23b8d3cffd439d404331df381d1b3e159..7995d1026c2c6c88498cdcfd39a125a5
      }
  }
 diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterFileService.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterFileService.swift
-index 8c991ab24fceb8e326daa30f3bd1dfb7c05af0ba..ac807fb305c5927bf7310273c114b5ac4fa1c1fa 100644
+index 8c991ab24fceb8e326daa30f3bd1dfb7c05af0ba..dc2e0ee9e68be37a647696fbca570f285f6b2b7d 100644
 --- a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterFileService.swift
 +++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterFileService.swift
 @@ -111,6 +111,30 @@ class GameImporterFileService : GameImporterFileServicing {
@@ -4179,7 +4179,7 @@ index 8c991ab24fceb8e326daa30f3bd1dfb7c05af0ba..ac807fb305c5927bf7310273c114b5ac
 +                }
 +                guard ZPS2BIOSProbe.isBIOS(destination) else { throw GameImporterError.unsupportedFile }
 +                if standardizedOriginalURL.deletingLastPathComponent() == standardizedRomsImportPathURL {
-+                    try? fm.removeItem(at: originalURL)
++                    try? await fm.removeItem(at: originalURL)
 +                }
 +            }
 +            queueItem.destinationUrl = destination

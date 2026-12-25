@@ -1,8 +1,8 @@
 {
   "base_commit": "698f7f906016e2613a43e0aa9d906c17a8fca2bc",
-  "patch_sha256": "19e9335512a3fa5fecff54a5a9d5d28809270cc1910eabc5d47eeec981707604",
+  "patch_sha256": "2cddd78556d3bc1a7becd928632434125e64ade2cdede1870dcaec3bbe4f472a",
   "design_revision": "v10-graphite-coverflow-profile",
-  "build_status": "v25: fix native XZ build target liblzma; runtime testing pending",
+  "build_status": "v26: await asynchronous BIOS import cleanup; runtime testing pending",
   "private_media_in_git": false,
   "armsx2_source_commit": "6982e723fe03c67f5101561c87029e216cc48db7",
   "archive_source_commit": "68acf70c1fb6e490e45bbd0c29590945c29a069d"
