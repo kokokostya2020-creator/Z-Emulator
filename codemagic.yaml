@@ -40,9 +40,17 @@ workflows:
           if ! xcrun -sdk iphoneos metal --version; then
             metal_dir="$(mktemp -d)"
             xcodebuild -downloadComponent metalToolchain -exportPath "$metal_dir"
-            metal_dmg="$(find "$metal_dir" -type f -iname '*.dmg' -print -quit)"
-            test -n "$metal_dmg"
-            xcodebuild -importComponent metalToolchain "$metal_dmg"
+            shopt -s nullglob
+            metal_bundles=("$metal_dir"/*.exportedBundle)
+            test "${#metal_bundles[@]}" -eq 1
+            metal_bundle="${metal_bundles[0]}"
+            test -e "$metal_bundle"
+            if ! xcodebuild -importComponent MetalToolchain -importPath "$metal_bundle"; then
+              xcrun --kill-cache
+              if ! xcrun -sdk iphoneos metal --version; then
+                sudo -n xcodebuild -importComponent MetalToolchain -importPath "$metal_bundle"
+              fi
+            fi
             for attempt in 1 2 3 4 5 6; do
               xcrun --kill-cache
               if xcrun -sdk iphoneos metal --version; then break; fi
