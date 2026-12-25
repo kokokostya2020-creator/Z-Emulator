@@ -36,7 +36,20 @@ workflows:
             PVRcheevos/rcheevos \
             Dependencies/ZipArchive
           xcodebuild -version
-          xcodebuild -showsdks; if ! xcrun -sdk iphoneos metal --version; then xcodebuild -downloadComponent MetalToolchain; fi; xcrun -sdk iphoneos metal --version
+          xcodebuild -showsdks
+          if ! xcrun -sdk iphoneos metal --version; then
+            metal_dir="$(mktemp -d)"
+            xcodebuild -downloadComponent metalToolchain -exportPath "$metal_dir"
+            metal_dmg="$(find "$metal_dir" -type f -iname '*.dmg' -print -quit)"
+            test -n "$metal_dmg"
+            xcodebuild -importComponent metalToolchain "$metal_dmg"
+            for attempt in 1 2 3 4 5 6; do
+              xcrun --kill-cache
+              if xcrun -sdk iphoneos metal --version; then break; fi
+              sleep 10
+            done
+          fi
+          xcrun -sdk iphoneos metal --version
           df -h .
           python3 Scripts/z-emulator/validate_source.py
           python3 -m unittest discover -s Scripts/z-emulator -p 'test_*.py'
