@@ -20,7 +20,7 @@ workflows:
           GIT_LFS_SKIP_SMUDGE=1 git fetch --depth=1 origin 698f7f906016e2613a43e0aa9d906c17a8fca2bc
           GIT_LFS_SKIP_SMUDGE=1 git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = 698f7f906016e2613a43e0aa9d906c17a8fca2bc
-          echo 'd2d65d18ae7e6f27511e166c3ea9ef92f684e920e19a98e8ab4815f4eaf5b692  ../Z-Emulator.patch' | shasum -a 256 -c -
+          echo 'a29e5ca2f7eb8078e47819f3ac5d7a64cd9e5cd614b85803337e3b350c0f0cd1  ../Z-Emulator.patch' | shasum -a 256 -c -
           git apply --check --whitespace=error-all ../Z-Emulator.patch
           git apply ../Z-Emulator.patch
           git diff --check

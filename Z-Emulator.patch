@@ -21236,7 +21236,7 @@ index 0000000000000000000000000000000000000000..a98c7a92654366394352ae4c8022c893
 +im.save(DEST/"stick.png",optimize=True)
 diff --git a/Scripts/z-emulator/test_archive_paths.py b/Scripts/z-emulator/test_archive_paths.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..2a84079c3b4522d1f75617c3338aadc799ff9cbb
+index 0000000000000000000000000000000000000000..a13f561ba1a801cbe63e8c74aaf7aac8e6513bae
 --- /dev/null
 +++ b/Scripts/z-emulator/test_archive_paths.py
 @@ -0,0 +1,175 @@
@@ -21395,9 +21395,9 @@ index 0000000000000000000000000000000000000000..2a84079c3b4522d1f75617c3338aadc7
 +        let iso = selected[0]
 +        precondition(iso.pathExtension.lowercased() == "iso")
 +        let expected = base.appendingPathComponent("disc.iso")
-+        let original = try Data(contentsOf: expected, options: .mappedIfSafe)
++        let sourceISO = try Data(contentsOf: expected, options: .mappedIfSafe)
 +        let actual = try Data(contentsOf: iso, options: .mappedIfSafe)
-+        precondition(actual == original)
++        precondition(actual == sourceISO)
 +        let info = ZPlayStationDiscProbe.inspect(iso)
 +        precondition(info?.system == .PS2 && info?.serial == "TEST-00000")
 +        // Move the disc first, then read its actual published location — the

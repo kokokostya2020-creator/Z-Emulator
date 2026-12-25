@@ -1,7 +1,7 @@
 {
   "base_commit": "698f7f906016e2613a43e0aa9d906c17a8fca2bc",
-  "patch_sha256": "d2d65d18ae7e6f27511e166c3ea9ef92f684e920e19a98e8ab4815f4eaf5b692",
+  "patch_sha256": "a29e5ca2f7eb8078e47819f3ac5d7a64cd9e5cd614b85803337e3b350c0f0cd1",
   "design_revision": "v8-near-edge-smooth-shelf",
-  "build_status": "v21: continuous shelf motion, 80-degree cases, archive selection and retry, accurate destination serial/cover lookup, explicit launch error; RAR5/32 MiB ISO regression; iPhone/JIT verification pending",
+  "build_status": "v21: continuous shelf motion, 80-degree cases, archive selection and retry, accurate destination serial/cover lookup, explicit launch error; RAR5/32 MiB ISO regression; iPhone/JIT verification pending; v22 fixes duplicate local name in RAR5 regression test",
   "private_media_in_git": false
 }
