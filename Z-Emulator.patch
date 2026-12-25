@@ -3508,10 +3508,19 @@ index 148c0ebcffc8e72eb0ab9e6957ec29217e7b3625..19c921b035a76e4d66ee87fba6ec749a
              let (shouldKeepAsIs, systemID) = await zipChecker.shouldKeepArchiveAsIs(filePath)
  
 diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift
-index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..28eb86730b5fa3b6a0a6e4e0ce31a755f14a0cbb 100644
+index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..9ac872772cf98cff22f67ce6c05830473cc7fa6f 100644
 --- a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift
 +++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift
-@@ -2702,6 +2702,11 @@ public final class GameImporter: GameImporting, ObservableObject {
+@@ -869,6 +869,8 @@ public final class GameImporter: GameImporting, ObservableObject {
+ 
+         for item in newItems {
+             let isDuplicateInQueue = currentQueue.contains { existing in
++                // Failed historical entries must not block a retry of the same file.
++                guard existing.status.blocksDuplicateProcessing else { return false }
+                 // Check if URL matches
+                 if existing.url == item.url {
+                     return true
+@@ -2702,6 +2704,11 @@ public final class GameImporter: GameImporting, ObservableObject {
          if isArtwork(item) { return .artwork }
          // BIOS check is expensive (database lookups, MD5 checks), so do it after cheap checks
          if isBIOS(item) { return .bios }
@@ -3523,7 +3532,7 @@ index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..28eb86730b5fa3b6a0a6e4e0ce31a755
          if isCDROM(item) { return .cdRom } // Covers .cue, .m3u, .iso, .chd etc.
  
          // Check for zip files - if in a system directory that supports zip-as-ROM, treat as game
-@@ -2746,6 +2751,11 @@ public final class GameImporter: GameImporting, ObservableObject {
+@@ -2746,6 +2753,11 @@ public final class GameImporter: GameImporting, ObservableObject {
              return nil
          }
  
@@ -3535,7 +3544,7 @@ index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..28eb86730b5fa3b6a0a6e4e0ce31a755
          // Use ArchiveZipSupportChecker to determine if this archive should be kept as-is
          // This handles MAME/CPS1/2/3 ROMs that are stored as zip files
          let (shouldKeep, systemID) = await ArchiveZipSupportChecker.shared.shouldKeepArchiveAsIs(item.url)
-@@ -2867,56 +2877,26 @@ public final class GameImporter: GameImporting, ObservableObject {
+@@ -2867,56 +2879,26 @@ public final class GameImporter: GameImporting, ObservableObject {
              throw ArchiveError.extractionFailed(msg)
          }
  
@@ -3600,7 +3609,7 @@ index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..28eb86730b5fa3b6a0a6e4e0ce31a755
          ]
  
          guard let extractor = extractors[archiveType] else {
-@@ -2949,8 +2929,6 @@ public final class GameImporter: GameImporting, ObservableObject {
+@@ -2949,8 +2931,6 @@ public final class GameImporter: GameImporting, ObservableObject {
          // Extract files flatly (preserve only filenames, flatten directory structure)
          var extractedFiles: [URL] = []
          var extractionError: Error?
@@ -3609,7 +3618,7 @@ index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..28eb86730b5fa3b6a0a6e4e0ce31a755
  
          do {
              // For 7z files, add a small delay after extraction to ensure async writes complete
-@@ -3005,54 +2983,10 @@ public final class GameImporter: GameImporting, ObservableObject {
+@@ -3005,54 +2985,10 @@ public final class GameImporter: GameImporting, ObservableObject {
                      continue
                  }
  
@@ -3668,7 +3677,7 @@ index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..28eb86730b5fa3b6a0a6e4e0ce31a755
              }
  
              ILOG("Extraction stream completed. Processed \(fileCount) files, \(extractedFiles.count) valid files")
-@@ -3089,21 +3023,10 @@ public final class GameImporter: GameImporting, ObservableObject {
+@@ -3089,21 +3025,10 @@ public final class GameImporter: GameImporting, ObservableObject {
              if let archiveError = error as? ArchiveError {
                  ELOG("ArchiveError details: \(archiveError)")
              }
@@ -3694,6 +3703,142 @@ index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..28eb86730b5fa3b6a0a6e4e0ce31a755
          }
  
          // If extraction failed, throw the error
+@@ -3139,6 +3064,17 @@ public final class GameImporter: GameImporting, ObservableObject {
+ 
+         ILOG("Extracted \(extractedFiles.count) files from archive \(archiveURL.lastPathComponent)")
+ 
++        if Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true {
++            let selected = ZArchiveImportSelection.filesToImport(extractedFiles)
++            guard !selected.isEmpty else {
++                throw ArchiveError.extractionFailed("В архиве нет поддерживаемых образов PS1/PS2.")
++            }
++            // Filter before publishing to the watched Imports folder. Otherwise
++            // a release's readme, checksum, advert or unrelated picture is queued
++            // as another game and can produce an error after the ISO succeeded.
++            extractedFiles = selected
++        }
++
+         // Move extracted files to imports directory for processing.
+         // Individual move failures are logged but do not abort the batch
+         // so that remaining files are not lost in a partially-moved state.
+@@ -3206,8 +3142,17 @@ public final class GameImporter: GameImporting, ObservableObject {
+                  + "\(failCount)/\(extractedFiles.count) move(s) failed; temp dir kept for recovery")
+             throw ArchiveError.batchMoveFailed(succeeded: filesToImportResult.count, total: extractedFiles.count)
+         }
+-        try await self.fileManager.removeItem(at: archiveURL)
+-        ILOG("Deleted original archive after extraction: \(archiveURL.lastPathComponent)")
++        // Extraction and publishing succeeded; cleanup is independent. A watcher
++        // or a transient file-provider lock must not relabel a valid imported ISO
++        // as a failed RAR after the game has already appeared.
++        if self.fileManager.fileExists(atPath: archiveURL.path) {
++            do {
++                try await self.fileManager.removeItem(at: archiveURL)
++                ILOG("Deleted original archive after extraction: \(archiveURL.lastPathComponent)")
++            } catch {
++                WLOG("Archive extracted; retained staging copy: \(error.localizedDescription)")
++            }
++        }
+     }
+ 
+     /// Imports a ROM patch file via `PatchRepository` (match, variant, idempotent re-import).
+diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterDatabaseService.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterDatabaseService.swift
+index 78fb3de23b8d3cffd439d404331df381d1b3e159..7995d1026c2c6c88498cdcfd39a125a508036bcd 100644
+--- a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterDatabaseService.swift
++++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterDatabaseService.swift
+@@ -107,8 +107,8 @@ class GameImporterDatabaseService : GameImporterDatabaseServicing {
+         // A multi-file set in a folder of its own is keyed by that folder too, so a second set
+         // with the same index name (disc.gdi) never matches the first one's record.
+         let setLocation = Self.setFolderLocation(of: destUrl, system: targetSystem)
+-        let pathSource = setLocation == nil ? queueItem.url : destUrl
+-        let partialPath = setLocation?.romPath ?? (targetSystem.rawValue as NSString).appendingPathComponent(filename)
++        let pathSource = destUrl
++        let partialPath = setLocation?.romPath ?? (targetSystem.rawValue as NSString).appendingPathComponent(destUrl.lastPathComponent)
+         let similarName = RomDatabase.altName(pathSource, systemIdentifier: targetSystem)
+ 
+         DLOG("Checking game cache for partialPath: \(partialPath) or similarName: \(similarName)")
+@@ -200,7 +200,7 @@ class GameImporterDatabaseService : GameImporterDatabaseServicing {
+             ? titleFromFilename.normalizedROMTitle()
+             : titleFromFilename
+         let destinationDir = (systemID.rawValue as NSString)
+-        let partialPath: String = setLocation?.romPath ?? (systemID.rawValue as NSString).appendingPathComponent(filename)
++        let partialPath: String = setLocation?.romPath ?? (systemID.rawValue as NSString).appendingPathComponent(destinationUrl.lastPathComponent)
+         /// Files of a set in its own folder are recorded where they are; flat files keep the legacy `<system>/<name>` form.
+         func relatedFile(_ url: URL) -> PVFile {
+             setLocation == nil ? PVFile(withPartialPath: destinationDir.appendingPathComponent(url.lastPathComponent)) : PVFile(withURL: url)
+@@ -299,7 +299,7 @@ class GameImporterDatabaseService : GameImporterDatabaseServicing {
+         if game.originalArtworkURL.isEmpty && game.originalArtworkFile == nil {
+             DLOG("FastArtworkLookupService: Attempting fast artwork lookup for '\(title)'")
+             if let artworkURL = await FastArtworkLookupService.shared.findArtwork(
+-                exactTitle: title,
++                exactTitle: game.title.isEmpty ? title : game.title,
+                 md5: md5,
+                 systemID: systemID
+             ) {
+@@ -1204,43 +1204,45 @@ class GameImporterDatabaseService : GameImporterDatabaseServicing {
+         systemID: SystemIdentifier
+     ) async {
+         let serialStart = Date()
+-        guard let serialResult = await DiscSerialExtractorRegistry.shared
+-                .extractSerial(from: queueItem.url, systemHint: systemID.rawValue) else {
+-            VLOG("Serial extraction: no serial found for \(queueItem.url.lastPathComponent)")
+-            return
+-        }
+-
+-        // Store the extracted serial on the game so it is persisted even if the
+-        // DB lookup fails (useful for manual matching later).
+-        game.romSerial = serialResult.serial
+-
+-        // Resolve the system hint, falling back to the already-resolved systemID.
++        let readableURL = queueItem.destinationUrl ?? queueItem.url
++        let serial: String
+         let lookupSystemID: SystemIdentifier
+-        if let hint = serialResult.systemIdentifierHint,
+-           let hinted = SystemIdentifier(rawValue: hint) {
+-            lookupSystemID = hinted
++        if Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true,
++           let disc = ZPlayStationDiscProbe.inspect(readableURL), let bootSerial = disc.serial {
++            serial = bootSerial
++            lookupSystemID = disc.system
++        } else if let result = await DiscSerialExtractorRegistry.shared
++                .extractSerial(from: readableURL, systemHint: systemID.rawValue) {
++            serial = result.serial
++            lookupSystemID = result.systemIdentifierHint.flatMap { SystemIdentifier(rawValue: $0) } ?? systemID
+         } else {
+-            lookupSystemID = systemID
++            VLOG("Serial extraction: no serial found for \(readableURL.lastPathComponent)")
++            return
+         }
++        game.romSerial = serial
+ 
+         do {
+             guard let metadata = try await lookup.searchROM(
+-                bySerial: serialResult.serial,
++                bySerial: serial,
+                 systemID: lookupSystemID
+             ) else {
+                 let elapsed = Date().timeIntervalSince(serialStart)
+-                ILOG("Serial lookup: no DB match for '\(serialResult.serial)' (\(String(format: "%.2f", elapsed))s)")
++                ILOG("Serial lookup: no DB match for '\(serial)' (\(String(format: "%.2f", elapsed))s)")
+                 return
+             }
+ 
+             let elapsed = Date().timeIntervalSince(serialStart)
+-            ILOG("Serial lookup: matched '\(serialResult.serial)' → '\(metadata.gameTitle)' in \(String(format: "%.2f", elapsed))s")
++            ILOG("Serial lookup: matched '\(serial)' → '\(metadata.gameTitle)' in \(String(format: "%.2f", elapsed))s")
+ 
+             // Apply metadata early — overrides the filename-derived title when
+             // the serial lookup finds a confident match.
++            if Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true,
++               !metadata.gameTitle.isEmpty {
++                game.title = metadata.gameTitle
++            }
+             _ = updateGameFields(game, metadata: metadata, forceRefresh: false)
+         } catch {
+-            WLOG("Serial lookup: error for '\(serialResult.serial)': \(error)")
++            WLOG("Serial lookup: error for '\(serial)': \(error)")
+         }
+     }
+ }
 diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterSystemsService.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterSystemsService.swift
 index fb8df7a9142c5744a55b1ac19a3cd050fdd1d6e0..5fc55318065ba841ffc0b105e8b6c2714baf82ae 100644
 --- a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterSystemsService.swift
@@ -3731,12 +3876,49 @@ index fb8df7a9142c5744a55b1ac19a3cd050fdd1d6e0..5fc55318065ba841ffc0b105e8b6c271
          DLOG("- Found \(systemIdentifiers.count) compatible systems by extension")
  
          let hasKnownExtension = !fileExtension.isEmpty && !systemIdentifiers.isEmpty
+diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZArchiveImportSelection.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZArchiveImportSelection.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..378ef461ec10358d98a59e95a4eb8000aee21013
+--- /dev/null
++++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZArchiveImportSelection.swift
+@@ -0,0 +1,31 @@
++import Foundation
++
++/// Select only files that belong to PS1/PS2 media or useful related files.
++/// An archive often includes a release note, screenshots, checksums or
++/// advertisements; these are not ROMs and must not produce bogus error rows.
++enum ZArchiveImportSelection {
++    private static let discExtensions: Set<String> = [
++        "iso", "bin", "cue", "chd", "cso", "isz", "img", "mdf", "nrg", "ciso",
++        "ps2", "elf", "pbp", "ccd", "m3u", "toc"
++    ]
++    private static let companionExtensions: Set<String> = ["sub", "sbi", "mds", "wav", "flac", "ape"]
++    private static let archiveExtensions: Set<String> = [
++        "rar", "zip", "7z", "7zip", "tar", "gz", "gzip", "bz2", "bzip2", "tgz", "tbz", "tbz2", "xz", "lzma", "lha", "lzh"
++    ]
++    static func filesToImport(_ files: [URL]) -> [URL] {
++        let primary = files.filter { discExtensions.contains($0.pathExtension.lowercased()) ||
++            archiveExtensions.contains($0.pathExtension.lowercased()) }
++        guard !primary.isEmpty else { return [] }
++        let names = Set(primary.map { $0.deletingPathExtension().lastPathComponent.lowercased() })
++        let hasIndex = primary.contains { ["cue", "m3u", "ccd", "toc", "mdf"].contains($0.pathExtension.lowercased()) }
++        return files.filter { url in
++            let ext = url.pathExtension.lowercased()
++            if discExtensions.contains(ext) || archiveExtensions.contains(ext) { return true }
++            if companionExtensions.contains(ext) { return hasIndex }
++            if ["jpg", "jpeg", "png"].contains(ext) {
++                return names.contains(url.deletingPathExtension().lastPathComponent.lowercased())
++            }
++            return false
++        }
++    }
++}
 diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZPlayStationDiscProbe.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZPlayStationDiscProbe.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..207bae5a48819a24616ee9b0f4ef947155e7f8c7
+index 0000000000000000000000000000000000000000..e2e14577821bad0144f9f904dec1e30f8a8c8447
 --- /dev/null
 +++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZPlayStationDiscProbe.swift
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,116 @@
 +import Foundation
 +import PVSystems
 +
@@ -3744,7 +3926,14 @@ index 0000000000000000000000000000000000000000..207bae5a48819a24616ee9b0f4ef9471
 +/// Unlike guessing from '.iso', this distinguishes the actual PS1 and PS2
 +/// boot commands without hashing the entire disc or loading it into memory.
 +enum ZPlayStationDiscProbe {
-+    static func identify(_ input: URL) -> SystemIdentifier? {
++    struct Disc {
++        let system: SystemIdentifier
++        let serial: String?
++    }
++
++    static func identify(_ input: URL) -> SystemIdentifier? { inspect(input)?.system }
++
++    static func inspect(_ input: URL) -> Disc? {
 +        let ext = input.pathExtension.lowercased()
 +        let url: URL
 +        if ext == "cue" {
@@ -3823,8 +4012,19 @@ index 0000000000000000000000000000000000000000..207bae5a48819a24616ee9b0f4ef9471
 +                            let key = fields[0].trimmingCharacters(in: .whitespacesAndNewlines)
 +                            let value = fields[1].trimmingCharacters(in: .whitespacesAndNewlines)
 +                            guard value.hasPrefix("CDROM") else { continue }
-+                            if key == "BOOT2" { return .PS2 }
-+                            if key == "BOOT" { return .PSX }
++                            let system: SystemIdentifier
++                            if key == "BOOT2" { system = .PS2 }
++                            else if key == "BOOT" { system = .PSX }
++                            else { continue }
++                            // Typical CDROM0:\SLUS_200.71;1 → SLUS-20071.
++                            // Match only the executable boot path, not random text.
++                            let pattern = #"\b([A-Z]{4})[_-]([0-9]{3})[.]([0-9]{2})\b"#
++                            let serial: String?
++                            if let range = value.range(of: pattern, options: .regularExpression) {
++                                serial = value[range].replacingOccurrences(of: "_", with: "-")
++                                    .replacingOccurrences(of: ".", with: "")
++                            } else { serial = nil }
++                            return Disc(system: system, serial: serial)
 +                        }
 +                        return nil
 +                    }
@@ -4072,10 +4272,10 @@ index 74260a5eaa08a331a3fb37dd343a41d9d82070d2..6fc18b5b22d5e0314116514760ce08ce
                  if let recents { self.recentlyPlayedModels = recents }
 diff --git a/PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift b/PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..b2ac5270dc23cb0a60dcd324c30b7f7ab6f51db1
+index 0000000000000000000000000000000000000000..76fc260e7d69ac97c2496382f75d2c539843a00f
 --- /dev/null
 +++ b/PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift
-@@ -0,0 +1,543 @@
+@@ -0,0 +1,487 @@
 +#if os(iOS)
 +import SwiftUI
 +import UIKit
@@ -4099,7 +4299,8 @@ index 0000000000000000000000000000000000000000..b2ac5270dc23cb0a60dcd324c30b7f7a
 +    )
 +    @State private var selectedID: String?
 +    @State private var selectingImport = false
-+    @GestureState private var drag: CGFloat = 0
++    @State private var shelfPosition: CGFloat = 0
++    @State private var dragOrigin: CGFloat?
 +    @State private var showingIntro = false
 +    @State private var showingStatistics = false
 +    @State private var settingsGame: GameCellModel?
@@ -4168,6 +4369,10 @@ index 0000000000000000000000000000000000000000..b2ac5270dc23cb0a60dcd324c30b7f7a
 +            } else if !selectingImport && !newIDs.contains(selectedID ?? "") {
 +                selectedID = newIDs.first
 +            }
++            // Database edits and new imports must not leave the visual shelf
++            // offset pointing at an old index.
++            dragOrigin = nil
++            shelfPosition = CGFloat(selectedIndex)
 +        }
 +        .sensoryFeedback(.selection, trigger: selectedID)
 +        .sheet(item: $settingsGame) { game in
@@ -4196,10 +4401,6 @@ index 0000000000000000000000000000000000000000..b2ac5270dc23cb0a60dcd324c30b7f7a
 +    private var background: some View {
 +        ZStack {
 +            Color(red: 0.035, green: 0.03, blue: 0.055)
-+            if let selectedGame {
-+                ZArtworkBackdrop(game: selectedGame)
-+                    .id("\(selectedGame.id)|\(selectedGame.trueArtworkURL)")
-+            }
 +            RadialGradient(colors: [Color(red: 0.12, green: 0.24, blue: 0.48).opacity(0.55), .clear],
 +                           center: .topTrailing, startRadius: 15, endRadius: 480)
 +            LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .top, endPoint: .bottom)
@@ -4232,33 +4433,31 @@ index 0000000000000000000000000000000000000000..b2ac5270dc23cb0a60dcd324c30b7f7a
 +        .foregroundStyle(.white)
 +    }
 +
-+    /// Render a small bounded window of cases. The selected item stays centered while dragging.
++    /// One continuous position drives every case. No separate gesture-state
++    /// reset and selected-index spring can fight over the same transform.
 +    private func carousel(width: CGFloat) -> some View {
-+        let stride = max(1, width * 0.33)
++        let stride = max(1, width * 0.46)
 +        let center = selectedIndex
-+        // games.count is the final, selectable import case. It follows all
-+        // real covers regardless of sorting or how many games are imported.
-+        let visible = (max(0, center - 9)..<min(games.count + 1, center + 10)).map {
++        let visibleCenter = Int(shelfPosition.rounded())
++        let first = max(0, min(center, visibleCenter) - 6)
++        let last = min(games.count + 1, max(center, visibleCenter) + 7)
++        let visible = (first..<max(first, last)).map {
 +            VisibleShelfItem(index: $0, game: games.indices.contains($0) ? games[$0] : nil)
 +        }
 +        return ZStack(alignment: .bottom) {
 +            ForEach(visible) { item in
 +                let index = item.index
 +                let game = item.game
-+                let position = CGFloat(index - center) + drag / stride
++                let position = CGFloat(index) - shelfPosition
 +                let distance = abs(position)
 +                let progress = min(1, distance)
-+                let scale = 1 - progress * 0.16
-+                // A compact shelf: larger gap around the open face, overlapping angled covers elsewhere.
-+                let shelfOffset = width * (0.75 * progress + 0.33 * max(0, distance - 1))
-+                let angle = Double(progress) * 62
-+                let frontWidth = width * CGFloat(cos(angle * .pi / 180))
-+                let spineWidth = width * 0.045 * progress
-+                HStack(spacing: 0) {
-+                    if spineWidth > 0.5 {
-+                        ZCaseSpine(width: spineWidth, height: width * 1.46)
-+                            .opacity(Double(progress))
-+                    }
++                let scale = 1 - progress * 0.10
++                // A nearly edge-on face, same direction on both sides.
++                // No extra artificial spine or clipping frame to jump in/out.
++                let angle = ZShelfMotion.angle(position: position)
++                let shelfOffset = ZShelfMotion.offset(position: position, width: width)
++                let hitWidth = max(width * 0.12, width * CGFloat(cos(angle * .pi / 180)))
++                ZStack {
 +                    Group {
 +                        if let game {
 +                            ZGameCase(game: game, selected: index == center)
@@ -4266,37 +4465,39 @@ index 0000000000000000000000000000000000000000..b2ac5270dc23cb0a60dcd324c30b7f7a
 +                            ZImportCase()
 +                        }
 +                    }
-+                        .frame(width: width, height: width * 1.46)
-+                        .rotation3DEffect(.degrees(-angle), axis: (x: 0, y: 1, z: 0),
-+                                          perspective: 0.10)
-+                        .frame(width: frontWidth, height: width * 1.46)
-+                        .clipped()
++                    .frame(width: width, height: width * 1.46)
++                    .rotation3DEffect(.degrees(-angle), axis: (x: 0, y: 1, z: 0), perspective: 0.04)
++                    .allowsHitTesting(false)
++                    Color.clear
++                        .frame(width: hitWidth, height: width * 1.46)
++                        .contentShape(Rectangle())
 +                }
-+                    .contentShape(Rectangle())
-+                    .scaleEffect(scale, anchor: .bottom)
-+                    .brightness(-Double(min(0.12, distance * 0.03)))
-+                    .opacity(max(0.81, 1 - Double(distance) * 0.025))
-+                    .offset(x: position < 0 ? -shelfOffset : shelfOffset)
-+                    .zIndex(10 - Double(distance))
-+                    .onTapGesture {
-+                        if game == nil { select(index); onImport() }
-+                        else if index == center, let game { onPlay(game.md5) }
-+                        else { select(index) }
++                .frame(width: hitWidth, height: width * 1.46)
++                .scaleEffect(scale, anchor: .bottom)
++                .brightness(-Double(min(0.12, distance * 0.03)))
++                .opacity(max(0.81, 1 - Double(distance) * 0.025))
++                .offset(x: shelfOffset)
++                .zIndex(10 - Double(distance))
++                .onTapGesture {
++                    guard dragOrigin == nil else { return }
++                    if game == nil { select(index); onImport() }
++                    else if index == center, let game { onPlay(game.md5) }
++                    else { select(index) }
++                }
++                .contextMenu {
++                    if let game {
++                        Button { onPlay(game.md5) } label: { Label("Играть", systemImage: "play.fill") }
++                        Button(role: .destructive) { onDelete(game.md5) } label: { Label("Удалить игру", systemImage: "trash") }
 +                    }
-+                    .contextMenu {
-+                        if let game {
-+                            Button { onPlay(game.md5) } label: { Label("Играть", systemImage: "play.fill") }
-+                            Button(role: .destructive) { onDelete(game.md5) } label: { Label("Удалить игру", systemImage: "trash") }
-+                        }
-+                    }
-+                    .accessibilityElement(children: .ignore)
-+                    .accessibilityLabel(game?.title ?? "Добавить игру")
-+                    .accessibilityAddTraits(index == center ? [.isSelected, .isButton] : .isButton)
-+                    .accessibilityAction {
-+                        if game == nil { select(index); onImport() }
-+                        else if index == center, let game { onPlay(game.md5) }
-+                        else { select(index) }
-+                    }
++                }
++                .accessibilityElement(children: .ignore)
++                .accessibilityLabel(game?.title ?? "Добавить игру")
++                .accessibilityAddTraits(index == center ? [.isSelected, .isButton] : .isButton)
++                .accessibilityAction {
++                    if game == nil { select(index); onImport() }
++                    else if index == center, let game { onPlay(game.md5) }
++                    else { select(index) }
++                }
 +            }
 +        }
 +        .padding(.bottom, 12)
@@ -4312,18 +4513,24 @@ index 0000000000000000000000000000000000000000..b2ac5270dc23cb0a60dcd324c30b7f7a
 +        .clipped()
 +        .gesture(
 +            DragGesture(minimumDistance: 8)
-+                .updating($drag) { value, state, _ in
-+                    let direction = value.translation.width
-+                    let hittingEdge = (center == 0 && direction > 0) || (center == games.count && direction < 0)
-+                    state = max(-stride * 3, min(stride * 3, direction * (hittingEdge ? 0.30 : 1)))
++                .onChanged { value in
++                    let origin = dragOrigin ?? shelfPosition
++                    if dragOrigin == nil { dragOrigin = origin }
++                    // Direct manipulation, no animation or overshooting spring
++                    // while the user's finger is on the shelf.
++                    withTransaction(Transaction(animation: nil)) {
++                        shelfPosition = ZShelfMotion.drag(origin: origin, translation: value.translation.width,
++                                                          stride: stride, count: games.count)
++                    }
 +                }
 +                .onEnded { value in
-+                    // Geometry may briefly collapse during rotation or root transitions.
-+                    // Clamp before converting to Int: non-finite values would trap.
-+                    let pages = -value.predictedEndTranslation.width / stride
-+                    guard pages.isFinite else { return }
-+                    let shift = Int(max(-4, min(4, pages)).rounded())
-+                    select(center + shift)
++                    let origin = dragOrigin ?? CGFloat(center)
++                    dragOrigin = nil
++                    // Limit momentum relative to the actual visible position, not
++                    // to the old selection: a short swipe never leaps four cases.
++                    select(ZShelfMotion.snap(origin: origin, translation: value.translation.width,
++                                              predicted: value.predictedEndTranslation.width,
++                                              stride: stride, count: games.count))
 +                }
 +        )
 +        .accessibilityAdjustableAction { direction in
@@ -4337,9 +4544,11 @@ index 0000000000000000000000000000000000000000..b2ac5270dc23cb0a60dcd324c30b7f7a
 +
 +    private func select(_ index: Int) {
 +        let bounded = min(max(index, 0), games.count)
-+        withAnimation(reduceMotion ? nil : .spring(response: 0.33, dampingFraction: 0.86)) {
-+            selectingImport = bounded == games.count
-+            selectedID = selectingImport ? nil : games[bounded].id
++        // Selection/metadata is updated without animation; only the shelf moves.
++        selectingImport = bounded == games.count
++        selectedID = selectingImport ? nil : games[bounded].id
++        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) {
++            shelfPosition = CGFloat(bounded)
 +        }
 +    }
 +
@@ -4448,69 +4657,10 @@ index 0000000000000000000000000000000000000000..b2ac5270dc23cb0a60dcd324c30b7f7a
 +    }
 +}
 +
-+/// A dim, blurred reflection of the actual selected cover; the title stays legible.
-+@MainActor
-+private struct ZArtworkBackdrop: View {
-+    let game: GameCellModel
-+    @State private var artwork: UIImage?
-+    @State private var reload = 0
-+
-+    var body: some View {
-+        GeometryReader { geo in
-+            Group {
-+                if let artwork {
-+                    Image(uiImage: artwork)
-+                        .resizable()
-+                        .scaledToFill()
-+                        .frame(width: geo.size.width, height: geo.size.height)
-+                        .clipped()
-+                        .blur(radius: 60)
-+                        .opacity(0.24)
-+                        .transition(.opacity)
-+                }
-+            }
-+        }
-+        .allowsHitTesting(false)
-+        .accessibilityHidden(true)
-+        .task(id: "\(game.id)|\(game.trueArtworkURL)|\(reload)") {
-+            artwork = nil
-+            let image = await ArtworkLoader.shared.loadArtwork(
-+                gameId: game.id, artworkURL: game.trueArtworkURL, gameTitle: game.title, priority: .medium
-+            )
-+            guard !Task.isCancelled else { return }
-+            withAnimation(.easeInOut(duration: 0.28)) { artwork = image }
-+        }
-+        .onReceive(ArtworkLoader.shared.artworkBecameAvailable) { ids in
-+            if ids.contains(where: { $0.caseInsensitiveCompare(game.id) == .orderedSame ||
-+                                     $0.caseInsensitiveCompare(game.md5) == .orderedSame }) { reload += 1 }
-+        }
-+        .onReceive(ArtworkLoader.shared.artworkNeedsReload) { _ in reload += 1 }
-+    }
-+}
-+
 +@MainActor
 +private final class ZStartupState {
 +    static let shared = ZStartupState()
 +    var didShow = false
-+}
-+
-+/// A narrow unlettered case edge: the real artwork remains the focus.
-+private struct ZCaseSpine: View {
-+    let width: CGFloat
-+    let height: CGFloat
-+
-+    var body: some View {
-+        ZStack {
-+            LinearGradient(colors: [Color(red: 0.17, green: 0.18, blue: 0.23),
-+                                    Color(red: 0.06, green: 0.07, blue: 0.10)],
-+                           startPoint: .leading, endPoint: .trailing)
-+        }
-+        .frame(width: width, height: height)
-+        .clipped()
-+        .overlay {
-+            RoundedRectangle(cornerRadius: 2).strokeBorder(.white.opacity(0.17), lineWidth: 1)
-+        }
-+    }
 +}
 +
 +/// A separate sheet for the selected game: copying, reordering or choosing
@@ -4592,24 +4742,18 @@ index 0000000000000000000000000000000000000000..b2ac5270dc23cb0a60dcd324c30b7f7a
 +                }
 +            }
 +            .frame(maxWidth: .infinity, maxHeight: .infinity)
-+            .padding(.leading, 5)
 +            .padding(2)
-+            Rectangle()
-+                .fill(LinearGradient(colors: [.white.opacity(0.23), .black.opacity(0.45)], startPoint: .leading, endPoint: .trailing))
-+                .frame(width: 7)
-+                .padding(.vertical, 2)
 +        }
 +        .clipShape(RoundedRectangle(cornerRadius: 5))
 +        .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.white.opacity(selected ? 0.6 : 0.12), lineWidth: 1) }
 +        .shadow(color: .black.opacity(0.85), radius: selected ? 16 : 6, y: 9)
 +        .task(id: "\(game.id)|\(game.trueArtworkURL)|\(reload)") {
-+            artwork = nil
 +            let value = await ArtworkLoader.shared.loadArtwork(
 +                gameId: game.id, artworkURL: game.trueArtworkURL, gameTitle: game.title,
 +                priority: selected ? .high : .medium, isVisible: true
 +            )
 +            guard !Task.isCancelled else { return }
-+            artwork = value
++            if let value { artwork = value }
 +        }
 +        .onReceive(ArtworkLoader.shared.artworkBecameAvailable) { ids in
 +            if ids.contains(where: { $0.caseInsensitiveCompare(game.id) == .orderedSame ||
@@ -4619,6 +4763,45 @@ index 0000000000000000000000000000000000000000..b2ac5270dc23cb0a60dcd324c30b7f7a
 +    }
 +}
 +#endif
+diff --git a/PVUI/Sources/PVSwiftUI/Home/ZShelfMotion.swift b/PVUI/Sources/PVSwiftUI/Home/ZShelfMotion.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc9011134bb1b793ab213dbf8e2e1a37e60c9681
+--- /dev/null
++++ b/PVUI/Sources/PVSwiftUI/Home/ZShelfMotion.swift
+@@ -0,0 +1,33 @@
++import Foundation
++
++/// Pure geometry and gesture decisions, shared by Z's shelf and regression tests.
++enum ZShelfMotion {
++    static func drag(origin: CGFloat, translation: CGFloat, stride: CGFloat, count: Int) -> CGFloat {
++        guard origin.isFinite, translation.isFinite, stride.isFinite, stride > 0 else { return 0 }
++        let proposed = origin - translation / stride
++        let bounded = max(0, min(CGFloat(max(0, count)), proposed))
++        // At most a fraction of a case beyond either boundary.
++        return bounded + max(-0.30, min(0.30, (proposed - bounded) * 0.18))
++    }
++
++    static func snap(origin: CGFloat, translation: CGFloat, predicted: CGFloat,
++                     stride: CGFloat, count: Int) -> Int {
++        let last = CGFloat(max(0, count))
++        guard origin.isFinite, stride.isFinite, stride > 0,
++              translation.isFinite, predicted.isFinite else { return 0 }
++        let actual = origin - translation / stride
++        let projected = origin - predicted / stride
++        let eased = min(actual + 1, max(actual - 1, projected))
++        return Int(max(0, min(last, eased)).rounded())
++    }
++
++    static func angle(position: CGFloat) -> Double {
++        Double(min(1, abs(position))) * 80
++    }
++
++    static func offset(position: CGFloat, width: CGFloat) -> CGFloat {
++        let distance = abs(position)
++        let value = width * (0.66 * min(1, distance) + 0.16 * max(0, distance - 1))
++        return position < 0 ? -value : value
++    }
++}
 diff --git a/PVUI/Sources/PVSwiftUI/Home/ZTowerScene.swift b/PVUI/Sources/PVSwiftUI/Home/ZTowerScene.swift
 new file mode 100644
 index 0000000000000000000000000000000000000000..cf63549db4bdb872078ab1b5f602cbc48ab95164
@@ -4926,20 +5109,22 @@ index 9c1032893e1c8ee2f4f8e9b71a47e62977ce5641..78f7dee6580ac8df3f55f5b5ebee0e52
              sheet(isPresented: isPresented) {
                  LiveContainerGamePicker(types: types) { urls in
 diff --git a/PVUI/Sources/PVSwiftUI/RootView/PVLibraryRootView.swift b/PVUI/Sources/PVSwiftUI/RootView/PVLibraryRootView.swift
-index abe3cd871480734791279b4b4644bf9fa53574ee..6af04bde6319591de79901d7b9585860001d04e3 100644
+index abe3cd871480734791279b4b4644bf9fa53574ee..b4e32025bb15f14d5072eded273714ed4371533a 100644
 --- a/PVUI/Sources/PVSwiftUI/RootView/PVLibraryRootView.swift
 +++ b/PVUI/Sources/PVSwiftUI/RootView/PVLibraryRootView.swift
-@@ -27,6 +27,9 @@ public struct PVLibraryRootView: View {
+@@ -27,6 +27,11 @@ public struct PVLibraryRootView: View {
      #if os(iOS)
      @ObservedObject private var controllerShortcuts = PVFeatureFlagsManager.shared.flag(.libraryControllerShortcuts)
      @State private var showsControllerDestinations = false
 +    @State private var zImportMessage: String?
 +    @State private var zImporting = false
 +    @State private var zCopying = false
++    @State private var zPriorImportIDs = Set<UUID>()
++    @State private var zLaunchMessage: String?
      @State private var pendingDestination: (() -> Void)?
      #endif
      @State private var navigationTask: Task<Void, Never>?
-@@ -111,8 +114,17 @@ public struct PVLibraryRootView: View {
+@@ -111,8 +116,17 @@ public struct PVLibraryRootView: View {
              .libraryGameImporter(isPresented: $navigation.showsFileImporter, types: [.data, .item]) { result in
                  switch result {
                  case .success(let urls):
@@ -4957,7 +5142,7 @@ index abe3cd871480734791279b4b4644bf9fa53574ee..6af04bde6319591de79901d7b9585860
                  case .failure(let error):
                      navigation.showMessage(error.localizedDescription, title: "Unable to Import Files")
                  }
-@@ -164,6 +176,11 @@ public struct PVLibraryRootView: View {
+@@ -164,6 +178,11 @@ public struct PVLibraryRootView: View {
              }
              #endif
              #if os(iOS)
@@ -4969,7 +5154,7 @@ index abe3cd871480734791279b4b4644bf9fa53574ee..6af04bde6319591de79901d7b9585860
              .onChange(of: controllerShortcuts.value) {
                  if !controllerShortcuts.value {
                      navigation.viewModel.headerFocus = nil
-@@ -280,7 +297,95 @@ public struct PVLibraryRootView: View {
+@@ -280,7 +299,125 @@ public struct PVLibraryRootView: View {
      }
      #endif
  
@@ -4984,8 +5169,18 @@ index abe3cd871480734791279b4b4644bf9fa53574ee..6af04bde6319591de79901d7b9585860
 +        zCopying = true
 +        zImporting = true
 +        zImportMessage = "Копирование файлов: \(urls.count)…"
-+        navigation.updatesController.resume()
-+        navigation.updatesController.handlePickedDocuments(urls) { result in
++        // Keep the picker grants alive across the async queue snapshot.
++        let heldURLs = urls.filter { $0.startAccessingSecurityScopedResource() }
++        Task { @MainActor in
++            defer { heldURLs.forEach { $0.stopAccessingSecurityScopedResource() } }
++            // Each new attempt starts a new status session, excluding failed
++            // history from previous imports. Do not discard the history itself.
++            let previous = await navigation.gameImporter.importQueue
++            zPriorImportIDs = Set(previous.filter {
++                $0.status.isFailure || $0.status.isSuccess
++            }.map(\.id))
++            navigation.updatesController.resume()
++            navigation.updatesController.handlePickedDocuments(urls) { result in
 +            zCopying = false
 +            switch result {
 +            case .success:
@@ -4998,17 +5193,27 @@ index abe3cd871480734791279b4b4644bf9fa53574ee..6af04bde6319591de79901d7b9585860
 +            case .failure(let error):
 +                zImporting = false
 +                zImportMessage = "Не удалось скопировать файл: \(error.localizedDescription)"
-+                navigation.showMessage(error.localizedDescription, title: "Ошибка импорта")
++                zLaunchMessage = error.localizedDescription
++            }
 +            }
 +        }
 +    }
 +
 +    @MainActor
-+    private func updateZImportStatus(_ items: [ImportQueueItem]) {
-+        if let item = items.first(where: { if case .failure = $0.status { return true }; return false }),
-+           case .failure(let error) = item.status {
++    private func updateZImportStatus(_ allItems: [ImportQueueItem]) {
++        let items = allItems.filter { !zPriorImportIDs.contains($0.id) }
++        guard !items.isEmpty else { return }
++        let active = items.filter {
++            switch $0.status { case .queued, .processing, .extracting: return true; default: return false }
++        }
++        let successes = items.filter { $0.status.isSuccess }.count
++        if !active.isEmpty {
++            zImporting = true
++            zImportMessage = "Импорт игр: \(successes) готово, \(active.count) в работе…"
++        } else if let item = items.first(where: { $0.status.isFailure }),
++                  case .failure(let error) = item.status {
 +            zImporting = false
-+            zImportMessage = "Ошибка импорта: \(error.localizedDescription)"
++            zImportMessage = "\(successes > 0 ? "Готово: \(successes). " : "")Ошибка: \(item.url.lastPathComponent): \(error.localizedDescription)"
 +        } else if items.contains(where: { if case .conflict = $0.status { return true }; return false }) {
 +            zImporting = false
 +            zImportMessage = "Не удалось сразу определить PS1 или PS2. Открой статус импорта."
@@ -5018,9 +5223,6 @@ index abe3cd871480734791279b4b4644bf9fa53574ee..6af04bde6319591de79901d7b9585860
 +        } else if items.allSatisfy({ $0.status.isSuccess }) {
 +            zImporting = false
 +            zImportMessage = "Импорт завершён."
-+        } else {
-+            zImporting = true
-+            zImportMessage = "Импорт игр: \(items.filter { $0.status.isSuccess }.count) из \(items.count)…"
 +        }
 +    }
 +
@@ -5043,12 +5245,16 @@ index abe3cd871480734791279b4b4644bf9fa53574ee..6af04bde6319591de79901d7b9585860
 +            onSettings: navigation.didTapSettings,
 +            onPlay: { md5 in
 +                guard let game = gameForZLibrary(md5) else {
-+                    navigation.showMessage("Не удалось найти игру в библиотеке.", title: "Игра недоступна")
++                    zLaunchMessage = "Не удалось найти игру в библиотеке."
++                    return
++                }
++                guard let url = game.file?.url, FileManager.default.fileExists(atPath: url.path) else {
++                    zLaunchMessage = "Образ игры не найден в хранилище. Импортируй его снова."
 +                    return
 +                }
 +                let choice = ZAutomaticLaunch.resolve(game)
 +                guard let core = choice.core else {
-+                    navigation.showMessage(choice.message ?? "Нет совместимого ядра.", title: "Запуск игры")
++                    zLaunchMessage = choice.message ?? "Нет совместимого ядра."
 +                    return
 +                }
 +                SkinKitSetup.prepareZControllerDefaults()
@@ -5060,12 +5266,21 @@ index abe3cd871480734791279b4b4644bf9fa53574ee..6af04bde6319591de79901d7b9585860
 +                }
 +            }
 +        )
-+        .overlay { LibraryProgressOverlay() }
++        // The shelf has its own progress banner. The old modal HUD could
++        // cover its touch targets while hash or artwork work was in progress.
++        .alert("Запуск или импорт игры", isPresented: Binding(
++            get: { zLaunchMessage != nil },
++            set: { if !$0 { zLaunchMessage = nil } }
++        )) {
++            Button("OK", role: .cancel) { zLaunchMessage = nil }
++        } message: {
++            Text(zLaunchMessage ?? "")
++        }
 +        #else
          PVLibraryDrawerHost(viewModel: navigation.viewModel) {
              GeometryReader { geometry in
                  VStack(spacing: 0) {
-@@ -330,6 +435,7 @@ public struct PVLibraryRootView: View {
+@@ -330,6 +467,7 @@ public struct PVLibraryRootView: View {
              SideMenuView(gameLibrary: navigation.gameLibrary, viewModel: navigation.viewModel, delegate: navigation, rootDelegate: navigation)
          }
          .overlay { LibraryProgressOverlay() }
@@ -21021,10 +21236,10 @@ index 0000000000000000000000000000000000000000..a98c7a92654366394352ae4c8022c893
 +im.save(DEST/"stick.png",optimize=True)
 diff --git a/Scripts/z-emulator/test_archive_paths.py b/Scripts/z-emulator/test_archive_paths.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c694555c5fc0ffd6f7636a94d159b652c3d3df9c
+index 0000000000000000000000000000000000000000..2a84079c3b4522d1f75617c3338aadc799ff9cbb
 --- /dev/null
 +++ b/Scripts/z-emulator/test_archive_paths.py
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,175 @@
 +"""A synthetic RAR4 fixture exercises the actual pinned Unrar backend, not ROMs."""
 +import pathlib
 +import shutil
@@ -21033,6 +21248,7 @@ index 0000000000000000000000000000000000000000..c694555c5fc0ffd6f7636a94d159b652
 +import tempfile
 +import unittest
 +import zlib
++from test_import_probe import fake_disc, PROBE
 +
 +ROOT = pathlib.Path(__file__).resolve().parents[2]
 +BASE = ROOT / "PVArchiving/Sources"
@@ -21053,6 +21269,30 @@ index 0000000000000000000000000000000000000000..c694555c5fc0ffd6f7636a94d159b652
 +        result += data
 +    result += header(0x7b, 0, b"")
 +    return bytes(result)
++
++def rar5(entries):
++    # Stored RAR5, generated from RARLab's published block format.
++    def vint(value):
++        result = bytearray()
++        while value >= 128:
++            result.append((value & 127) | 128)
++            value >>= 7
++        result.append(value)
++        return bytes(result)
++    def header(body):
++        raw = vint(len(body)) + body
++        return struct.pack("<I", zlib.crc32(raw)) + raw
++    out = bytearray(b"Rar!\x1a\x07\x01\x00")
++    out += header(vint(1) + vint(0) + vint(0))
++    for name, data in entries:
++        encoded = name.encode("utf-8")
++        out += header(vint(2) + vint(2) + vint(len(data)) + vint(4)
++                      + vint(len(data)) + vint(0x20)
++                      + struct.pack("<I", zlib.crc32(data)) + vint(0)
++                      + vint(0) + vint(len(encoded)) + encoded)
++        out += data
++    out += header(vint(5) + vint(0) + vint(0))
++    return bytes(out)
 +
 +class ArchivePathTests(unittest.TestCase):
 +    def test_both_backends_and_no_midstream_move(self):
@@ -21093,6 +21333,22 @@ index 0000000000000000000000000000000000000000..c694555c5fc0ffd6f7636a94d159b652
 +                ("nested\\game.iso", b"nested-disc"),
 +                ("nested\\track.cue", b"cue-data"),
 +            ]))
++            # RAR5 + a nested ISO larger than an UnRAR callback, alongside
++            # realistic ancillary files that must never appear as bogus games.
++            disc = root / "disc.iso"
++            fake_disc(disc, "BOOT2")
++            with disc.open("ab") as stream:
++                stream.truncate(32 * 1024 * 1024)
++            iso = disc.read_bytes()
++            (root/"ps2-rar5.rar").write_bytes(rar5([
++                ("Игры/PS2 test #1.iso", iso),
++                ("Игры/readme.nfo", b"release note"),
++                ("screenshots/unrelated.png", b"not a cover"),
++            ]))
++            (src/"ZPlayStationDiscProbe.swift").write_text(PROBE.read_text().replace("import PVSystems", "") +
++                "\nenum SystemIdentifier: String { case PSX, PS2 }\n")
++            selection = ROOT / "PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZArchiveImportSelection.swift"
++            shutil.copyfile(selection, src/selection.name)
 +            (root/"conflict.rar").write_bytes(rar4([("same.iso",b"one"),("same.iso",b"two")]))
 +            (src/"Check.swift").write_text(r"""import Foundation
 +@main struct Check {
@@ -21128,7 +21384,30 @@ index 0000000000000000000000000000000000000000..c694555c5fc0ffd6f7636a94d159b652
 +        } catch {
 +            precondition(error.localizedDescription.contains("Conflicting duplicate RAR entry"))
 +        }
++        let discDestination = base.appendingPathComponent("ps2-rar5-out", isDirectory: true)
++        var all: [URL] = []
++        for try await url in RarBackend().extract(at: base.appendingPathComponent("ps2-rar5.rar"), to: discDestination, progress: { _ in }) {
++            all.append(url)
++        }
++        precondition(all.count == 3)
++        let selected = ZArchiveImportSelection.filesToImport(all)
++        precondition(selected.count == 1)
++        let iso = selected[0]
++        precondition(iso.pathExtension.lowercased() == "iso")
++        let expected = base.appendingPathComponent("disc.iso")
++        let original = try Data(contentsOf: expected, options: .mappedIfSafe)
++        let actual = try Data(contentsOf: iso, options: .mappedIfSafe)
++        precondition(actual == original)
++        let info = ZPlayStationDiscProbe.inspect(iso)
++        precondition(info?.system == .PS2 && info?.serial == "TEST-00000")
++        // Move the disc first, then read its actual published location — the
++        // same sequence as the ROM database metadata import.
++        let published = base.appendingPathComponent("published.iso")
++        try fm.moveItem(at: iso, to: published)
++        precondition(!fm.fileExists(atPath: iso.path))
++        precondition(ZPlayStationDiscProbe.inspect(published)?.serial == "TEST-00000")
 +        print("Real RAR streaming regression passed")
++        print("RAR5 → nested ISO → filtered import → moved file → PS2 boot serial regression passed")
 +    }
 +}
 +""")
@@ -21310,6 +21589,57 @@ index 0000000000000000000000000000000000000000..b0061dc0c1c1ec92e1a0d007020fb4ea
 +            subprocess.run(["swiftc",str(d/"main.swift"),"-o",str(d/"check")],check=True)
 +            subprocess.run([str(d/"check")],check=True)
 +if __name__=="__main__": unittest.main()
+diff --git a/Scripts/z-emulator/test_shelf_motion.py b/Scripts/z-emulator/test_shelf_motion.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..11851404a718a54c8146473d48e158c1e169bcdc
+--- /dev/null
++++ b/Scripts/z-emulator/test_shelf_motion.py
+@@ -0,0 +1,45 @@
++"""Regression checks for Z's shelf, archive retry, and real installed-path metadata."""
++import pathlib, shutil, subprocess, tempfile, unittest
++ROOT=pathlib.Path(__file__).resolve().parents[2]
++MOTION=ROOT/"PVUI/Sources/PVSwiftUI/Home/ZShelfMotion.swift"
++class ShelfMotionTests(unittest.TestCase):
++    def test_import_status_and_retry_use_actual_attempt(self):
++        importer=(ROOT/"PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift").read_text()
++        db=(ROOT/"PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterDatabaseService.swift").read_text()
++        root=(ROOT/"PVUI/Sources/PVSwiftUI/RootView/PVLibraryRootView.swift").read_text()
++        self.assertIn("guard existing.status.blocksDuplicateProcessing else { return false }",importer)
++        self.assertIn("ZArchiveImportSelection.filesToImport(extractedFiles)",importer)
++        self.assertLess(importer.index("ZArchiveImportSelection.filesToImport"),importer.index("moveBatchExtractedFiles(extractedFiles, to: importsPath)"))
++        self.assertIn("let readableURL = queueItem.destinationUrl ?? queueItem.url",db)
++        self.assertIn("appendingPathComponent(destinationUrl.lastPathComponent)",db)
++        self.assertIn("zPriorImportIDs.contains($0.id)",root)
++        self.assertIn('Text(zLaunchMessage ?? "")',root)
++        self.assertIn('FileManager.default.fileExists(atPath: url.path)',root)
++    @unittest.skipUnless(shutil.which("swiftc"),"Swift compiler unavailable")
++    def test_real_shelf_motion(self):
++        with tempfile.TemporaryDirectory() as d:
++            d=pathlib.Path(d)
++            src=MOTION.read_text()+"""
++precondition(ZShelfMotion.angle(position: 0) == 0)
++precondition(ZShelfMotion.angle(position: -1) == 80)
++precondition(ZShelfMotion.angle(position: 1) == 80)
++precondition(ZShelfMotion.offset(position: 0, width: 100) == 0)
++precondition(ZShelfMotion.offset(position: -1, width: 100) == -66)
++precondition(ZShelfMotion.offset(position: 1, width: 100) == 66)
++precondition(ZShelfMotion.drag(origin: 2, translation: -50, stride: 50, count: 8) == 3)
++precondition(ZShelfMotion.drag(origin: 2, translation: 50, stride: 50, count: 8) == 1)
++precondition(ZShelfMotion.drag(origin: 0, translation: 1000, stride: 50, count: 8) == -0.30)
++precondition(ZShelfMotion.snap(origin: 2, translation: -40, predicted: -2000, stride: 50, count: 8) == 4)
++precondition(ZShelfMotion.snap(origin: 0, translation: 100, predicted: 1000, stride: 50, count: 8) == 0)
++precondition(ZShelfMotion.snap(origin: 8, translation: -100, predicted: -1000, stride: 50, count: 8) == 8)
++precondition(ZShelfMotion.snap(origin: 0, translation: .nan, predicted: 0, stride: 1, count: 8) == 0)
++for i in 0..<100 {
++    let a = CGFloat(i)/100, b = CGFloat(i+1)/100
++    precondition(ZShelfMotion.offset(position: a, width: 100) < ZShelfMotion.offset(position: b, width: 100))
++}
++print("Shelf continuous-motion regression passed")
++"""
++            (d/"main.swift").write_text(src)
++            subprocess.run(["swiftc",str(d/"main.swift"),"-o",str(d/"check")],check=True)
++            subprocess.run([str(d/"check")],check=True)
++if __name__=="__main__": unittest.main()
 diff --git a/Scripts/z-emulator/test_verify_ipa.py b/Scripts/z-emulator/test_verify_ipa.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..f555a458fbed11f1ee3d8fd42c987f7dbed8450d
@@ -21407,10 +21737,10 @@ index 0000000000000000000000000000000000000000..f555a458fbed11f1ee3d8fd42c987f7d
 +    unittest.main()
 diff --git a/Scripts/z-emulator/validate_source.py b/Scripts/z-emulator/validate_source.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c76e91a3cc4bd8584f5200767f14d43d2faf0cd8
+index 0000000000000000000000000000000000000000..c93e662923a0fa77f8879b6da1a68da18bd8ec34
 --- /dev/null
 +++ b/Scripts/z-emulator/validate_source.py
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,138 @@
 +#!/usr/bin/env python3
 +"""Portable structural checks; these do not replace Xcode or device testing."""
 +import json
@@ -21508,12 +21838,15 @@ index 0000000000000000000000000000000000000000..c76e91a3cc4bd8584f5200767f14d43d
 +
 +def check_shelf_and_default_skin():
 +    source=(ROOT/"PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift").read_text()
-+    assert 'let angle = Double(progress) * 62' in source
-+    assert 'let spineWidth = width * 0.045 * progress' in source
++    motion=(ROOT/"PVUI/Sources/PVSwiftUI/Home/ZShelfMotion.swift").read_text()
++    assert 'Double(min(1, abs(position))) * 80' in motion
++    assert 'ZShelfMotion.angle(position: position)' in source
++    assert 'ZCaseSpine' not in source
 +    assert 'Text("Z")' not in source
-+    assert 'let stride = max(1, width * 0.33)' in source
-+    assert 'guard pages.isFinite else { return }' in source
-+    assert 'Int(max(-4, min(4, pages)).rounded())' in source
++    assert '@GestureState' not in source
++    assert 'withTransaction(Transaction(animation: nil))' in source
++    assert 'ZShelfMotion.snap(' in source
++    assert 'easeOut(duration: 0.24)' in source
 +    assert 'allowedSystemIdentifiers: ["com.provenance.psx", "com.provenance.ps2"]' in source
 +    setup=(ROOT/"PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/SkinKitSetup.swift").read_text()
 +    assert 'for system in [SystemIdentifier.PSX, SystemIdentifier.PS2]' in setup
