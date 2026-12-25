@@ -5386,7 +5386,7 @@ index 0000000000000000000000000000000000000000..b68b0545f091fe6f49c1a21e8b9f7e70
 +}
 diff --git a/PVUI/Sources/PVSwiftUI/Home/ZTowerScene.swift b/PVUI/Sources/PVSwiftUI/Home/ZTowerScene.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..92b82762fb85f38470fc904485c65f46650e5a89
+index 0000000000000000000000000000000000000000..27cd4056381ce791674837bb669f44e8f29548bb
 --- /dev/null
 +++ b/PVUI/Sources/PVSwiftUI/Home/ZTowerScene.swift
 @@ -0,0 +1,341 @@
@@ -5606,7 +5606,7 @@ index 0000000000000000000000000000000000000000..92b82762fb85f38470fc904485c65f46
 +        .preferredColorScheme(.dark)
 +        .task {
 +            guard isStartup else { raised = true; return }
-+            let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
++            let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
 +            let movieURL = [documents?.appendingPathComponent("ZStartup.mp4"),
 +                            Bundle.module.url(forResource: "ZStartup", withExtension: "mp4", subdirectory: "ZStartup")]
 +                .compactMap { $0 }.first { FileManager.default.fileExists(atPath: $0.path) }
