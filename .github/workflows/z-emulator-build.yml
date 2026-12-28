@@ -47,7 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = 698f7f906016e2613a43e0aa9d906c17a8fca2bc
-          echo 'c846322c6dfc9a35acb52f204edcbaf3b9e5c38855781e42edc386468c995936  ../Z-Emulator.patch' | shasum -a 256 -c -
+          echo 'a6649029e520ebe6db5a4d48c358db1e305dc8184400518729d4dba8f971af6f  ../Z-Emulator.patch' | shasum -a 256 -c -
           git apply --check --whitespace=error-all ../Z-Emulator.patch
           git apply ../Z-Emulator.patch
           git diff --check
@@ -68,10 +68,32 @@ jobs:
             Dependencies/ZipArchive
           test -f PVCoreBridgeRetro/Package.swift
 
-      - name: Check selected toolchain
+      - name: Check selected toolchain and Metal compiler
         run: |
+          set -euo pipefail
           xcodebuild -version
           xcodebuild -showsdks
+          if ! xcrun -sdk iphoneos metal --version; then
+            metal_dir="$(mktemp -d)"
+            xcodebuild -downloadComponent metalToolchain -exportPath "$metal_dir"
+            shopt -s nullglob
+            metal_bundles=("$metal_dir"/*.exportedBundle)
+            test "${#metal_bundles[@]}" -eq 1
+            metal_bundle="${metal_bundles[0]}"
+            test -e "$metal_bundle"
+            if ! xcodebuild -importComponent MetalToolchain -importPath "$metal_bundle"; then
+              xcrun --kill-cache
+              if ! xcrun -sdk iphoneos metal --version; then
+                sudo -n xcodebuild -importComponent MetalToolchain -importPath "$metal_bundle"
+              fi
+            fi
+            for attempt in 1 2 3 4 5 6; do
+              xcrun --kill-cache
+              if xcrun -sdk iphoneos metal --version; then break; fi
+              sleep 10
+            done
+          fi
+          xcrun -sdk iphoneos metal --version
           df -h "$RUNNER_TEMP"
 
       - name: Validate Z-specific source assets and package verifier
@@ -106,6 +128,39 @@ jobs:
           mise install "tuist@${TUIST_VERSION}"
           mise exec -- tuist version | tee /dev/stderr | grep -qx "${TUIST_VERSION}"
 
+      - name: Build and test native archive engine
+        run: |
+          set -euo pipefail
+          for tool in cmake ninja pkg-config; do
+            command -v "$tool" >/dev/null || brew install "$tool"
+          done
+          bash Scripts/z-emulator/build_z_archive.sh "$RUNNER_TEMP/z-archive"
+          test -d PVArchiving/Vendor/ZArchiveNative.xcframework
+          python3 -m unittest discover -s Scripts/z-emulator -p 'test_*.py'
+          swift test --package-path PVArchiving --filter ZCompressedDiscImportTests 2>&1 | tee "$RUNNER_TEMP/z-archive-tests.log"
+          grep -q "Native 7z single pass, mislabeled RAR, exact output" "$RUNNER_TEMP/z-archive-tests.log"
+          grep -q "Native stored RAR5 rejects an altered byte and cleans staging" "$RUNNER_TEMP/z-archive-tests.log"
+          grep -q "Native archive cancellation removes staging and preserves source" "$RUNNER_TEMP/z-archive-tests.log"
+
+      - name: Build interpreter-only ARMSX2 for iPhone
+        run: |
+          set -euo pipefail
+          bash Scripts/z-emulator/build_armsx2_interpreter.sh "$RUNNER_TEMP/z-armsx2"
+          python3 - <<'PYBIOS'
+          import pathlib, plistlib
+          p = pathlib.Path('CoresRetro/RetroArch/Core.plist')
+          data = plistlib.loads(p.read_bytes())
+          def update(x):
+              if isinstance(x, dict):
+                  if x.get('PVCoreIdentifier') == 'armsx2.libretro.framework':
+                      x['PVJITRequirement'] = 'notRequired'
+                  for value in x.values(): update(value)
+              elif isinstance(x, list):
+                  for value in x: update(value)
+          update(data)
+          p.write_bytes(plistlib.dumps(data, sort_keys=False))
+          PYBIOS
+
       - name: Generate focused Z workspace
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -130,7 +185,8 @@ jobs:
             EXCLUDED_ARCHS=x86_64 \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO AD_HOC_CODE_SIGNING_ALLOWED=YES \
             DEVELOPMENT_TEAM="" ORG_IDENTIFIER=org.z-emulator \
-            MARKETING_VERSION=0.1.0 CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            MARKETING_VERSION=0.1.8 CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            Z_ARMSX2_CORE_PATH="$RUNNER_TEMP/z-armsx2/armsx2_libretro.dylib" \
             SWIFT_PACKAGE_ALLOW_WRITING_TO_DIRECTORY="$GITHUB_WORKSPACE/source" \
             2>&1 | tee "$RUNNER_TEMP/z-build.log"
 
@@ -139,6 +195,18 @@ jobs:
           set -euo pipefail
           app="$RUNNER_TEMP/ZEmulator.xcarchive/Products/Applications/ZEmulator.app"
           test -d "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :ZARMSX2InterpreterABI' "$app/Frameworks/armsx2.libretro.framework/Info.plist")" = 1
+          xcrun nm -gU "$app/Frameworks/armsx2.libretro.framework/armsx2.libretro" > "$RUNNER_TEMP/z-interpreter-exports.txt"
+          grep -q '_z_armsx2_interpreter_abi$' "$RUNNER_TEMP/z-interpreter-exports.txt"
+          shopt -s nullglob
+          archive_frameworks=("$app"/Frameworks/PVArchiving*_PackageProduct.framework)
+          test "${#archive_frameworks[@]}" -eq 1
+          archive_framework="${archive_frameworks[0]}"
+          archive_executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$archive_framework/Info.plist")"
+          xcrun nm -U "$archive_framework/$archive_executable" > "$RUNNER_TEMP/z-archive-symbols.txt"
+          for symbol in archive_read_support_format_7zip archive_read_support_format_rar archive_read_support_format_rar5 archive_read_data; do
+            grep -Eq "[[:space:]]_${symbol}$" "$RUNNER_TEMP/z-archive-symbols.txt"
+          done
           python3 Scripts/z-emulator/verify_ipa.py --app "$app"
           bash Scripts/ci/package-ipa.sh "$app" Z-iPhone.ipa ZEmulator.app --without-extensions
           python3 Scripts/z-emulator/verify_ipa.py Z-iPhone.ipa
@@ -157,6 +225,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Z-build-log
-          path: ${{ runner.temp }}/z-build.log
+          path: |
+            ${{ runner.temp }}/z-build.log
+            ${{ runner.temp }}/z-archive-tests.log
+            ${{ runner.temp }}/z-interpreter-exports.txt
+            ${{ runner.temp }}/z-archive-symbols.txt
           if-no-files-found: ignore
           retention-days: 3
