@@ -1,8 +1,8 @@
 {
   "base_commit": "698f7f906016e2613a43e0aa9d906c17a8fca2bc",
-  "patch_sha256": "1cb4fdd05d780742917115e80237568c91e3f7a8f95d2b597bd30372ea4a7560",
+  "patch_sha256": "a6649029e520ebe6db5a4d48c358db1e305dc8184400518729d4dba8f971af6f",
   "design_revision": "v10-graphite-coverflow-profile",
-  "build_status": "v27: fix optional startup movie URL; runtime testing pending",
+  "build_status": "Final Linux source QA: 35/35 tests, no skips, 56/56 changed Swift files parse, 1/1 local checkout helper; six stock iOS core ABI checks and actual Play! Linux original PS2 ISO graphics, controller, silent PCM timing; Apple SDK/device/game FPS pending",
   "private_media_in_git": false,
   "armsx2_source_commit": "6982e723fe03c67f5101561c87029e216cc48db7",
   "archive_source_commit": "68acf70c1fb6e490e45bbd0c29590945c29a069d"

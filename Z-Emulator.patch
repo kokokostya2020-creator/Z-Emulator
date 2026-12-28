@@ -1,9 +1,9 @@
 diff --git a/.github/workflows/z-emulator-build.yml b/.github/workflows/z-emulator-build.yml
 new file mode 100644
-index 0000000000000000000000000000000000000000..98df50f803067daabeecdc8025a83bd4ee9d0ffb
+index 0000000..f594c14
 --- /dev/null
 +++ b/.github/workflows/z-emulator-build.yml
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,214 @@
 +name: Build Z iPhone IPA
 +
 +on:
@@ -54,10 +54,32 @@ index 0000000000000000000000000000000000000000..98df50f803067daabeecdc8025a83bd4
 +            Dependencies/ZipArchive
 +          test -f PVCoreBridgeRetro/Package.swift
 +
-+      - name: Check selected toolchain
++      - name: Check selected toolchain and Metal compiler
 +        run: |
++          set -euo pipefail
 +          xcodebuild -version
 +          xcodebuild -showsdks
++          if ! xcrun -sdk iphoneos metal --version; then
++            metal_dir="$(mktemp -d)"
++            xcodebuild -downloadComponent metalToolchain -exportPath "$metal_dir"
++            shopt -s nullglob
++            metal_bundles=("$metal_dir"/*.exportedBundle)
++            test "${#metal_bundles[@]}" -eq 1
++            metal_bundle="${metal_bundles[0]}"
++            test -e "$metal_bundle"
++            if ! xcodebuild -importComponent MetalToolchain -importPath "$metal_bundle"; then
++              xcrun --kill-cache
++              if ! xcrun -sdk iphoneos metal --version; then
++                sudo -n xcodebuild -importComponent MetalToolchain -importPath "$metal_bundle"
++              fi
++            fi
++            for attempt in 1 2 3 4 5 6; do
++              xcrun --kill-cache
++              if xcrun -sdk iphoneos metal --version; then break; fi
++              sleep 10
++            done
++          fi
++          xcrun -sdk iphoneos metal --version
 +          df -h "$RUNNER_TEMP"
 +
 +      - name: Validate Z-specific source assets and package verifier
@@ -92,6 +114,39 @@ index 0000000000000000000000000000000000000000..98df50f803067daabeecdc8025a83bd4
 +          mise install "tuist@${TUIST_VERSION}"
 +          mise exec -- tuist version | tee /dev/stderr | grep -qx "${TUIST_VERSION}"
 +
++      - name: Build and test native archive engine
++        run: |
++          set -euo pipefail
++          for tool in cmake ninja pkg-config; do
++            command -v "$tool" >/dev/null || brew install "$tool"
++          done
++          bash Scripts/z-emulator/build_z_archive.sh "$RUNNER_TEMP/z-archive"
++          test -d PVArchiving/Vendor/ZArchiveNative.xcframework
++          python3 -m unittest discover -s Scripts/z-emulator -p 'test_*.py'
++          swift test --package-path PVArchiving --filter ZCompressedDiscImportTests 2>&1 | tee "$RUNNER_TEMP/z-archive-tests.log"
++          grep -q "Native 7z single pass, mislabeled RAR, exact output" "$RUNNER_TEMP/z-archive-tests.log"
++          grep -q "Native stored RAR5 rejects an altered byte and cleans staging" "$RUNNER_TEMP/z-archive-tests.log"
++          grep -q "Native archive cancellation removes staging and preserves source" "$RUNNER_TEMP/z-archive-tests.log"
++
++      - name: Build interpreter-only ARMSX2 for iPhone
++        run: |
++          set -euo pipefail
++          bash Scripts/z-emulator/build_armsx2_interpreter.sh "$RUNNER_TEMP/z-armsx2"
++          python3 - <<'PYBIOS'
++          import pathlib, plistlib
++          p = pathlib.Path('CoresRetro/RetroArch/Core.plist')
++          data = plistlib.loads(p.read_bytes())
++          def update(x):
++              if isinstance(x, dict):
++                  if x.get('PVCoreIdentifier') == 'armsx2.libretro.framework':
++                      x['PVJITRequirement'] = 'notRequired'
++                  for value in x.values(): update(value)
++              elif isinstance(x, list):
++                  for value in x: update(value)
++          update(data)
++          p.write_bytes(plistlib.dumps(data, sort_keys=False))
++          PYBIOS
++
 +      - name: Generate focused Z workspace
 +        env:
 +          GITHUB_TOKEN: ${{ github.token }}
@@ -116,7 +171,8 @@ index 0000000000000000000000000000000000000000..98df50f803067daabeecdc8025a83bd4
 +            EXCLUDED_ARCHS=x86_64 \
 +            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO AD_HOC_CODE_SIGNING_ALLOWED=YES \
 +            DEVELOPMENT_TEAM="" ORG_IDENTIFIER=org.z-emulator \
-+            MARKETING_VERSION=0.1.0 CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
++            MARKETING_VERSION=0.1.8 CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
++            Z_ARMSX2_CORE_PATH="$RUNNER_TEMP/z-armsx2/armsx2_libretro.dylib" \
 +            SWIFT_PACKAGE_ALLOW_WRITING_TO_DIRECTORY="$GITHUB_WORKSPACE" \
 +            2>&1 | tee "$RUNNER_TEMP/z-build.log"
 +
@@ -125,6 +181,18 @@ index 0000000000000000000000000000000000000000..98df50f803067daabeecdc8025a83bd4
 +          set -euo pipefail
 +          app="$RUNNER_TEMP/ZEmulator.xcarchive/Products/Applications/ZEmulator.app"
 +          test -d "$app"
++          test "$(/usr/libexec/PlistBuddy -c 'Print :ZARMSX2InterpreterABI' "$app/Frameworks/armsx2.libretro.framework/Info.plist")" = 1
++          xcrun nm -gU "$app/Frameworks/armsx2.libretro.framework/armsx2.libretro" > "$RUNNER_TEMP/z-interpreter-exports.txt"
++          grep -q '_z_armsx2_interpreter_abi$' "$RUNNER_TEMP/z-interpreter-exports.txt"
++          shopt -s nullglob
++          archive_frameworks=("$app"/Frameworks/PVArchiving*_PackageProduct.framework)
++          test "${#archive_frameworks[@]}" -eq 1
++          archive_framework="${archive_frameworks[0]}"
++          archive_executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$archive_framework/Info.plist")"
++          xcrun nm -U "$archive_framework/$archive_executable" > "$RUNNER_TEMP/z-archive-symbols.txt"
++          for symbol in archive_read_support_format_7zip archive_read_support_format_rar archive_read_support_format_rar5 archive_read_data; do
++            grep -Eq "[[:space:]]_${symbol}$" "$RUNNER_TEMP/z-archive-symbols.txt"
++          done
 +          python3 Scripts/z-emulator/verify_ipa.py --app "$app"
 +          bash Scripts/ci/package-ipa.sh "$app" Z-iPhone.ipa ZEmulator.app --without-extensions
 +          python3 Scripts/z-emulator/verify_ipa.py Z-iPhone.ipa
@@ -143,11 +211,15 @@ index 0000000000000000000000000000000000000000..98df50f803067daabeecdc8025a83bd4
 +        uses: actions/upload-artifact@v4
 +        with:
 +          name: Z-build-log
-+          path: ${{ runner.temp }}/z-build.log
++          path: |
++            ${{ runner.temp }}/z-build.log
++            ${{ runner.temp }}/z-archive-tests.log
++            ${{ runner.temp }}/z-interpreter-exports.txt
++            ${{ runner.temp }}/z-archive-symbols.txt
 +          if-no-files-found: ignore
 +          retention-days: 3
 diff --git a/CoresRetro/RetroArch/scripts/make_frameworks_retroarch.sh b/CoresRetro/RetroArch/scripts/make_frameworks_retroarch.sh
-index e933aac3996fc980cfce7b465df37dfd71122a02..1f833bda5a3f61f17317541c18684152af87143a 100755
+index e933aac..1f833bd 100755
 --- a/CoresRetro/RetroArch/scripts/make_frameworks_retroarch.sh
 +++ b/CoresRetro/RetroArch/scripts/make_frameworks_retroarch.sh
 @@ -433,6 +433,14 @@ for dylib in $(find "$BASE_DIR"/modules -maxdepth 1 -type f -regex '.*libretro.*
@@ -167,7 +239,7 @@ index e933aac3996fc980cfce7b465df37dfd71122a02..1f833bda5a3f61f17317541c18684152
          echo "MakeFrameworks: ERROR — framework ${fwName}.framework has no executable!" >&2
 diff --git a/Dev/Config/Z-Info.plist b/Dev/Config/Z-Info.plist
 new file mode 100644
-index 0000000000000000000000000000000000000000..816a9a8f55d818686c2b0f2f20da54b4873955f7
+index 0000000..816a9a8
 --- /dev/null
 +++ b/Dev/Config/Z-Info.plist
 @@ -0,0 +1,2589 @@
@@ -2761,7 +2833,7 @@ index 0000000000000000000000000000000000000000..816a9a8f55d818686c2b0f2f20da54b4
 +</dict>
 +</plist>
 diff --git a/PVArchiving/Package.swift b/PVArchiving/Package.swift
-index c4e0db50cebbed8f3cbac9ecd095787db69f83b6..29e5ce9d546e788c593608097d2f5057e6cfcd2a 100644
+index c4e0db5..29e5ce9 100644
 --- a/PVArchiving/Package.swift
 +++ b/PVArchiving/Package.swift
 @@ -1,5 +1,9 @@
@@ -2801,7 +2873,7 @@ index c4e0db50cebbed8f3cbac9ecd095787db69f83b6..29e5ce9d546e788c593608097d2f5057
  )
 diff --git a/PVArchiving/Sources/PVArchiving/Backends/ArchiveOutputPath.swift b/PVArchiving/Sources/PVArchiving/Backends/ArchiveOutputPath.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..62035d7e248c704ba0884c658ff1edf8b07bc2fd
+index 0000000..62035d7
 --- /dev/null
 +++ b/PVArchiving/Sources/PVArchiving/Backends/ArchiveOutputPath.swift
 @@ -0,0 +1,62 @@
@@ -2868,7 +2940,7 @@ index 0000000000000000000000000000000000000000..62035d7e248c704ba0884c658ff1edf8
 +    }
 +}
 diff --git a/PVArchiving/Sources/PVArchiving/Backends/CompressedStreamBackends.swift b/PVArchiving/Sources/PVArchiving/Backends/CompressedStreamBackends.swift
-index c9b064a80aa8e767a1e173d4e9db7370ac12125e..6c1e81be1730332dbe4c8b338c2e94ebe29cff93 100644
+index c9b064a..6c1e81b 100644
 --- a/PVArchiving/Sources/PVArchiving/Backends/CompressedStreamBackends.swift
 +++ b/PVArchiving/Sources/PVArchiving/Backends/CompressedStreamBackends.swift
 @@ -22,28 +22,19 @@ func extractCompressedStream(
@@ -2906,7 +2978,7 @@ index c9b064a80aa8e767a1e173d4e9db7370ac12125e..6c1e81be1730332dbe4c8b338c2e94eb
          yield(fullPath)
          progress(1.0)
 diff --git a/PVArchiving/Sources/PVArchiving/Backends/RarBackend.swift b/PVArchiving/Sources/PVArchiving/Backends/RarBackend.swift
-index d09932fdb1d74daf5cf22c3986d2b098cfb74301..b93c0ac544a91c467015d5df6cc01d183399f601 100644
+index d09932f..dc73345 100644
 --- a/PVArchiving/Sources/PVArchiving/Backends/RarBackend.swift
 +++ b/PVArchiving/Sources/PVArchiving/Backends/RarBackend.swift
 @@ -6,7 +6,6 @@
@@ -2917,7 +2989,16 @@ index d09932fdb1d74daf5cf22c3986d2b098cfb74301..b93c0ac544a91c467015d5df6cc01d18
  #if canImport(Unrar)
  import Unrar
  #endif
-@@ -29,24 +28,72 @@ public struct RarBackend: ArchiveExtractorBackend {
+@@ -21,7 +20,7 @@ public struct RarBackend: ArchiveExtractorBackend {
+         progress: @escaping @Sendable (Double) -> Void
+     ) -> AsyncThrowingStream<URL, Error> {
+         AsyncThrowingStream { continuation in
+-            Task {
++            let worker = Task {
+                 do {
+                     guard FileManager.default.fileExists(atPath: source.path) else {
+                         throw ArchiveError.extractionFailed("RAR file does not exist: \(source.path)")
+@@ -29,24 +28,92 @@ public struct RarBackend: ArchiveExtractorBackend {
                      try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
                      #if canImport(Unrar)
                      let archive = try Archive(path: source.path)
@@ -2944,6 +3025,25 @@ index d09932fdb1d74daf5cf22c3986d2b098cfb74301..b93c0ac544a91c467015d5df6cc01d18
 -                            try data.write(to: fullPath)
 -                            continuation.yield(fullPath)
 +                    let files = entries.filter { !$0.directory }
++                    #if canImport(ZArchiveNative)
++                    // Preflight with Unrar for split/encrypted archives and preserve its
++                    // compatible duplicate-name behavior. Stream ordinary RAR5 in Z.
++                    guard !files.contains(where: { $0.encrypted }) else {
++                        throw ArchiveError.extractionFailed("The RAR archive is password protected.")
++                    }
++                    if Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true,
++                       Set(files.map(\.fileName)).count == files.count {
++                        let input = try FileHandle(forReadingFrom: source)
++                        let magic = try input.read(upToCount: 8)
++                        try input.close()
++                        if magic == Data([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00]) {
++                            let extracted = try ZStreamingArchive.extract(at: source, to: destination, format: .rar, progress: progress)
++                            for file in extracted { continuation.yield(file) }
++                            continuation.finish()
++                            return
++                        }
++                    }
++                    #endif
 +                    let total = max(files.count, 1)
 +                    guard !files.isEmpty else { throw ArchiveError.extractionFailed("RAR archive has no files.") }
 +                    // Unrar.swift 0.6 matches by raw filename alone. Exact repeated
@@ -2976,6 +3076,7 @@ index d09932fdb1d74daf5cf22c3986d2b098cfb74301..b93c0ac544a91c467015d5df6cc01d18
 +                            try archive.extract(entry, handler: { chunk, entryProgress in
 +                                guard writeError == nil else { entryProgress.cancel(); return }
 +                                do {
++                                    try Task.checkCancellation()
 +                                    try autoreleasepool { try output.write(contentsOf: chunk) }
 +                                    written += UInt64(chunk.count)
 +                                    let fraction = Double(i) + entryProgress.fractionCompleted
@@ -3006,11 +3107,25 @@ index d09932fdb1d74daf5cf22c3986d2b098cfb74301..b93c0ac544a91c467015d5df6cc01d18
                      }
                      #else
                      throw ArchiveError.backendUnavailable("Unrar")
+@@ -56,6 +123,7 @@ public struct RarBackend: ArchiveExtractorBackend {
+                     continuation.finish(throwing: error)
+                 }
+             }
++            continuation.onTermination = { @Sendable _ in worker.cancel() }
+         }
+     }
+ }
 diff --git a/PVArchiving/Sources/PVArchiving/Backends/SevenZipBackend.swift b/PVArchiving/Sources/PVArchiving/Backends/SevenZipBackend.swift
-index a5975ce36ef8a4c2e2116246f408eb9b6ff4c97d..06542aa1f858ec7255354b6b64a4bc5126dcdd22 100644
+index a5975ce..1fdd19a 100644
 --- a/PVArchiving/Sources/PVArchiving/Backends/SevenZipBackend.swift
 +++ b/PVArchiving/Sources/PVArchiving/Backends/SevenZipBackend.swift
-@@ -41,9 +41,21 @@ public struct SevenZipBackend: ArchiveExtractorBackend, ArchiveListingBackend {
+@@ -36,14 +36,26 @@ public struct SevenZipBackend: ArchiveExtractorBackend, ArchiveListingBackend {
+         progress: @escaping @Sendable (Double) -> Void
+     ) -> AsyncThrowingStream<URL, Error> {
+         AsyncThrowingStream { continuation in
+-            Task {
++            let worker = Task {
+                 do {
                      try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
                      switch engine {
                      case .plzmaSDK:
@@ -3032,7 +3147,15 @@ index a5975ce36ef8a4c2e2116246f408eb9b6ff4c97d..06542aa1f858ec7255354b6b64a4bc51
                              WLOG("PLzmaSDK failed: \(error.localizedDescription). Falling back to SWCompression.")
                              try extractSWCompression(from: source, to: destination, yield: { continuation.yield($0) }, progress: progress)
                          }
-@@ -77,39 +89,34 @@ public struct SevenZipBackend: ArchiveExtractorBackend, ArchiveListingBackend {
+@@ -55,6 +67,7 @@ public struct SevenZipBackend: ArchiveExtractorBackend, ArchiveListingBackend {
+                     continuation.finish(throwing: error)
+                 }
+             }
++            continuation.onTermination = { @Sendable _ in worker.cancel() }
+         }
+     }
+ 
+@@ -77,39 +90,34 @@ public struct SevenZipBackend: ArchiveExtractorBackend, ArchiveListingBackend {
                  throw ArchiveError.extractionFailed("7z archive is empty")
              }
  
@@ -3093,7 +3216,7 @@ index a5975ce36ef8a4c2e2116246f408eb9b6ff4c97d..06542aa1f858ec7255354b6b64a4bc51
          #else
          throw ArchiveError.backendUnavailable("PLzmaSDK")
 diff --git a/PVArchiving/Sources/PVArchiving/Backends/TarBackend.swift b/PVArchiving/Sources/PVArchiving/Backends/TarBackend.swift
-index 5c10393641dfb4ece0d9bb6a0c544b0728b3c1e7..5f69ef3aef4b93079bb9b34388a0a159a310d5a3 100644
+index 5c10393..5f69ef3 100644
 --- a/PVArchiving/Sources/PVArchiving/Backends/TarBackend.swift
 +++ b/PVArchiving/Sources/PVArchiving/Backends/TarBackend.swift
 @@ -26,18 +26,9 @@ public struct TarBackend: ArchiveExtractorBackend {
@@ -3120,7 +3243,7 @@ index 5c10393641dfb4ece0d9bb6a0c544b0728b3c1e7..5f69ef3aef4b93079bb9b34388a0a159
                          }
 diff --git a/PVArchiving/Sources/PVArchiving/Backends/ZStreamingArchive.swift b/PVArchiving/Sources/PVArchiving/Backends/ZStreamingArchive.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f3ae56f65f1048daabffad71dded1f2eb9951d5
+index 0000000..4f3ae56
 --- /dev/null
 +++ b/PVArchiving/Sources/PVArchiving/Backends/ZStreamingArchive.swift
 @@ -0,0 +1,111 @@
@@ -3236,7 +3359,7 @@ index 0000000000000000000000000000000000000000..4f3ae56f65f1048daabffad71dded1f2
 +}
 +#endif
 diff --git a/PVArchiving/Sources/PVArchiving/Backends/ZipBackend.swift b/PVArchiving/Sources/PVArchiving/Backends/ZipBackend.swift
-index 577f33c0bb8bb671aeff7ef4de9d50b311fdaaec..1e83068fccceb2d5736b01e5ec09c76fb6cf6d68 100644
+index 577f33c..1e83068 100644
 --- a/PVArchiving/Sources/PVArchiving/Backends/ZipBackend.swift
 +++ b/PVArchiving/Sources/PVArchiving/Backends/ZipBackend.swift
 @@ -110,6 +110,9 @@ public struct ZipBackend: ArchiveExtractorBackend, ArchiveListingBackend, Archiv
@@ -3289,7 +3412,7 @@ index 577f33c0bb8bb671aeff7ef4de9d50b311fdaaec..1e83068fccceb2d5736b01e5ec09c76f
  }
  #endif
 diff --git a/PVArchiving/Sources/PVArchivingFormats/ArchiveFormat.swift b/PVArchiving/Sources/PVArchivingFormats/ArchiveFormat.swift
-index b0adc32b91223d67f60b0d43ceaccba9f7b2e9cb..0f00a71b0ad7093e6194dab2a8299d8f86ba07b3 100644
+index b0adc32..0f00a71 100644
 --- a/PVArchiving/Sources/PVArchivingFormats/ArchiveFormat.swift
 +++ b/PVArchiving/Sources/PVArchivingFormats/ArchiveFormat.swift
 @@ -26,7 +26,7 @@ public enum ArchiveFormat: String, CaseIterable, Sendable, Codable, Equatable, H
@@ -3303,10 +3426,10 @@ index b0adc32b91223d67f60b0d43ceaccba9f7b2e9cb..0f00a71b0ad7093e6194dab2a8299d8f
          case .gzip:    return ["gz", "gzip"]
 diff --git a/PVArchiving/Tests/PVArchivingTests/ZCompressedDiscImportTests.swift b/PVArchiving/Tests/PVArchivingTests/ZCompressedDiscImportTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..c58cac1737be593d6ddec5234c0f800a07da390f
+index 0000000..ad7cf1a
 --- /dev/null
 +++ b/PVArchiving/Tests/PVArchivingTests/ZCompressedDiscImportTests.swift
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,98 @@
 +import Foundation
 +import Testing
 +@testable import PVArchiving
@@ -3328,6 +3451,52 @@ index 0000000000000000000000000000000000000000..c58cac1737be593d6ddec5234c0f800a
 +        #expect(bodies == ["cue-data", "nested-disc", "root-disc"])
 +        #expect(progress.last == 1)
 +        #expect(ZStreamingArchive.version.contains("3.8.12"))
++    }
++    @Test("Native stored RAR5 rejects an altered byte and cleans staging")
++    func storedRAR5CRC() throws {
++        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
++        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: root) }
++        let valid = root.appendingPathComponent("valid.rar")
++        let damaged = root.appendingPathComponent("damaged.rar")
++        let goodBytes = try #require(Data(base64Encoded: "UmFyIRoHAQDFGjMyAwEAAGHuRDAcAgIZBBkgOoIU3QAAD25lc3RlZC9kaXNjLmlzb1otb3JpZ2luYWwtdGVzdC1kaXNjLTEyMzQZsjo1AwUAAA=="))
++        let badBytes = try #require(Data(base64Encoded: "UmFyIRoHAQDFGjMyAwEAAGHuRDAcAgIZBBkgOoIU3QAAD25lc3RlZC9kaXNjLmlzb1otb3JoZ2luYWwtdGVzdC1kaXNjLTEyMzQZsjo1AwUAAA=="))
++        try goodBytes.write(to: valid)
++        try badBytes.write(to: damaged)
++        let output = root.appendingPathComponent("output", isDirectory: true)
++        let files = try ZStreamingArchive.extract(at: valid, to: output, format: .rar) { _ in }
++        let file = try #require(files.first)
++        #expect(try Data(contentsOf: file) == Data("Z-original-test-disc-1234".utf8))
++        let before = try FileManager.default.contentsOfDirectory(atPath: output.path).sorted()
++        do {
++            _ = try ZStreamingArchive.extract(at: damaged, to: output, format: .rar) { _ in }
++            Issue.record("Corrupt archive accepted")
++        } catch {
++            #expect(error.localizedDescription.contains("CRC32"))
++        }
++        #expect(try FileManager.default.contentsOfDirectory(atPath: output.path).sorted() == before)
++        #expect(try Data(contentsOf: damaged) == badBytes)
++    }
++    @Test("Native archive cancellation removes staging and preserves source")
++    func nativeCancellation() async throws {
++        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
++        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: root) }
++        let source = root.appendingPathComponent("valid.rar")
++        let bytes = try #require(Data(base64Encoded: "UmFyIRoHAQDFGjMyAwEAAJlqs8AVAgIZBBkgOoIU3QAACGRpc2MuaXNvWi1vcmlnaW5hbC10ZXN0LWRpc2MtMTIzNBmyOjUDBQAA"))
++        try bytes.write(to: source)
++        let destination = root.appendingPathComponent("output", isDirectory: true)
++        let worker = Task {
++            try ZStreamingArchive.extract(at: source, to: destination, format: .rar) { progress in
++                if progress < 1 { withUnsafeCurrentTask { $0?.cancel() } }
++            }
++        }
++        do {
++            _ = try await worker.value
++            Issue.record("Cancellation not propagated")
++        } catch is CancellationError { }
++        #expect(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
++        #expect(try Data(contentsOf: source) == bytes)
 +    }
 +    #endif
 +
@@ -3360,7 +3529,7 @@ index 0000000000000000000000000000000000000000..c58cac1737be593d6ddec5234c0f800a
 +    }
 +}
 diff --git a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift
-index 997d08a66fff074029387bd46dc4a9dccc88758b..cf0948948a02b6648b44539b4b6350d9869ef738 100644
+index 997d08a..cf09489 100644
 --- a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift
 +++ b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPS2Button.swift
 @@ -49,14 +49,14 @@
@@ -3384,7 +3553,7 @@ index 997d08a66fff074029387bd46dc4a9dccc88758b..cf0948948a02b6648b44539b4b6350d9
              case "leftanalogdown": self = .leftAnalogDown
              case "leftanalogleft": self = .leftAnalogLeft
 diff --git a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPSXButton.swift b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPSXButton.swift
-index 7aa795176a0b3d0a9c6498c51166dbae3e59b373..1cf6fdd6ff6331b91540c07bec906479241702bc 100644
+index 7aa7951..1cf6fdd 100644
 --- a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPSXButton.swift
 +++ b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/PVPSXButton.swift
 @@ -49,11 +49,11 @@
@@ -3416,7 +3585,7 @@ index 7aa795176a0b3d0a9c6498c51166dbae3e59b373..1cf6fdd6ff6331b91540c07bec906479
          }
 diff --git a/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/ZPlayStationCompatibilityPolicy.swift b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/ZPlayStationCompatibilityPolicy.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..a19c43463769e12fc64972cc25e99bb6e0db167f
+index 0000000..a19c434
 --- /dev/null
 +++ b/PVCoreBridge/Sources/PVCoreBridge/Features/Controls/ZPlayStationCompatibilityPolicy.swift
 @@ -0,0 +1,32 @@
@@ -3454,7 +3623,7 @@ index 0000000000000000000000000000000000000000..a19c43463769e12fc64972cc25e99bb6
 +}
 diff --git a/PVCoreBridge/Tests/PVCoreBridgeTests/ZPlayStationCompatibilityPolicyTests.swift b/PVCoreBridge/Tests/PVCoreBridgeTests/ZPlayStationCompatibilityPolicyTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..2bef53d8292a901ff60efd085267ef9c9e9da63e
+index 0000000..2bef53d
 --- /dev/null
 +++ b/PVCoreBridge/Tests/PVCoreBridgeTests/ZPlayStationCompatibilityPolicyTests.swift
 @@ -0,0 +1,34 @@
@@ -3493,7 +3662,7 @@ index 0000000000000000000000000000000000000000..2bef53d8292a901ff60efd085267ef9c
 +    }
 +}
 diff --git a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore+Scaling.swift b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore+Scaling.swift
-index 45c35565130317cd0f3cdfa9b665f25dae679931..45af4fae2707e8067208dce81664444745620040 100644
+index 45c3556..45af4fa 100644
 --- a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore+Scaling.swift
 +++ b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore+Scaling.swift
 @@ -179,13 +179,13 @@ extension PVThinLibretroCore {
@@ -3513,7 +3682,7 @@ index 45c35565130317cd0f3cdfa9b665f25dae679931..45af4fae2707e8067208dce816644447
              pairs.append(("beetle_psx_widescreen_hack", "enabled"))
          }
 diff --git a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore.swift b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore.swift
-index 063eb4181fadee2ca744302646364eaa6939e28e..58452dc30dca1a63046a4aa2060ba3323b923e03 100644
+index 063eb41..58452dc 100644
 --- a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore.swift
 +++ b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroCore.swift
 @@ -176,6 +176,8 @@ class PVThinLibretroCore: PVEmulatorCore, @unchecked Sendable {
@@ -3653,10 +3822,90 @@ index 063eb4181fadee2ca744302646364eaa6939e28e..58452dc30dca1a63046a4aa2060ba332
              guard MouseGameRegistry.shared.snesMousePortIndex(md5: romMD5, title: romTitleForLookup) == port else { return nil }
              // A saved mouse on the other port already consumes the shared relative motion.
 diff --git a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroFrontend.mm b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroFrontend.mm
-index d29d3fd59f3b171f9ed0eeaa4d5b75e81bbeb38f..afe061cab404b043c3e980c8e59d32d320af54d3 100644
+index d29d3fd..7ad8bf8 100644
 --- a/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroFrontend.mm
 +++ b/PVCoreBridgeRetro/Sources/PVLibRetro/PVThinLibretroFrontend.mm
-@@ -3601,8 +3601,13 @@ static bool thin_environment(unsigned cmd, void *data) {
+@@ -20,6 +20,8 @@
+ #import "PVThinLibretroFrontend.h"
+ #import "PVRetroArchStateDecoder.h"
+ #import "PVThinCoreCallGate.h"
++#include "ZPlayAnalogSafety.h"
++#include "ZPlayAudioConfig.hpp"
+ #if TARGET_OS_MACCATALYST
+ #include "PVCatalystPlayGL.hpp"
+ #endif
+@@ -1285,7 +1287,16 @@ static void thin_input_poll(void) {
+ static int16_t thin_input_state(unsigned port, unsigned device, unsigned index, unsigned id) {
+     PVThinLibretroFrontend *self = _thinCurrentTLS;
+     if (!self) return 0;
+-    return [self _thinInputStatePort:port device:device index:index id:id];
++    int16_t value = [self _thinInputStatePort:port device:device index:index id:id];
++    // This affects stick axes only (not buttons/triggers), and only Play!.
++    // Apply after either delegate or the direct responder has supplied input.
++    if ((device & RETRO_DEVICE_MASK) == RETRO_DEVICE_ANALOG &&
++        index <= RETRO_DEVICE_INDEX_ANALOG_RIGHT && id <= RETRO_DEVICE_ID_ANALOG_Y &&
++        [self.coreIdentifier isEqualToString:@"play.libretro.framework"] &&
++        [[[NSBundle mainBundle] objectForInfoDictionaryKey:@"PVZEmulator"] boolValue]) {
++        return z_play_safe_axis(value);
++    }
++    return value;
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -3567,6 +3578,52 @@ static bool thin_environment(unsigned cmd, void *data) {
+ // MARK: - Core loading via dlopen
+ // ---------------------------------------------------------------------------
+ 
++#if TARGET_OS_IOS && !TARGET_OS_MACCATALYST
++// Play! reads Documents/Play Data Files/config.xml at core initialization.
++// The stock 22-block audio buffer drops batches in our real Linux tests;
++// 44 blocks preserved approximately the full nominal stream. This is a
++// default migration, not a volume change; preserve all custom settings.
++static void z_prepare_play_audio_default(void) {
++    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
++    NSString *key = @"Z.Play.AudioBlockDefault44.v1";
++    if ([defaults boolForKey:key]) return;
++
++    NSFileManager *fm = NSFileManager.defaultManager;
++    NSURL *documents = [[fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
++    if (!documents) return;
++    NSURL *directory = [documents URLByAppendingPathComponent:@"Play Data Files" isDirectory:YES];
++    NSURL *url = [directory URLByAppendingPathComponent:@"config.xml" isDirectory:NO];
++    NSError *fileError = nil;
++    std::string config;
++    if ([fm fileExistsAtPath:url.path]) {
++        NSDictionary *attributes = [fm attributesOfItemAtPath:url.path error:&fileError];
++        if (!attributes || ![attributes[NSFileType] isEqual:NSFileTypeRegular] ||
++            [attributes[NSFileSize] unsignedLongLongValue] > 1024 * 1024) return;
++        NSData *existing = [NSData dataWithContentsOfURL:url options:0 error:&fileError];
++        if (!existing || existing.length == 0) return;
++        config.assign(static_cast<const char *>(existing.bytes), existing.length);
++        if (!z_play_audio::migrate_default(config)) {
++            // Leave a custom value, duplicate, or unfamiliar XML alone.
++            [defaults setBool:YES forKey:key];
++            return;
++        }
++    } else {
++        if (![fm createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:&fileError]) {
++            WLOG(@"[Z-PS2] cannot create Play! audio configuration: %@", fileError);
++            return;
++        }
++        config = z_play_audio::fresh_config();
++    }
++    NSData *data = [NSData dataWithBytes:config.data() length:config.size()];
++    if (![data writeToURL:url options:NSDataWritingAtomic error:&fileError]) {
++        WLOG(@"[Z-PS2] cannot prepare Play! audio configuration: %@", fileError);
++        return;
++    }
++    [defaults setBool:YES forKey:key];
++    ILOG(@"[Z-PS2] Play! audio block default prepared: 44");
++}
++#endif
++
+ - (BOOL)loadCoreAtPath:(NSString *)corePath error:(NSError **)error {
+     if (_dylibHandle) {
+         [self unloadCore];
+@@ -3601,8 +3658,19 @@ static bool thin_environment(unsigned cmd, void *data) {
          return NO;
      }
  #endif
@@ -3668,11 +3917,30 @@ index d29d3fd59f3b171f9ed0eeaa4d5b75e81bbeb38f..afe061cab404b043c3e980c8e59d32d3
 +    NSDictionary *zInfo = [NSDictionary dictionaryWithContentsOfFile:[zFramework stringByAppendingPathComponent:@"Info.plist"]];
 +    BOOL zInterpreter = [self.coreIdentifier isEqualToString:@"armsx2.libretro.framework"] &&
 +                        [zInfo[@"ZARMSX2InterpreterABI"] isEqual:@1];
++    BOOL zPS2 = [self.coreIdentifier isEqualToString:@"armsx2.libretro.framework"] ||
++                [self.coreIdentifier isEqualToString:@"pcsx2.libretro.framework"] ||
++                [self.coreIdentifier isEqualToString:@"play.libretro.framework"];
++    if (zPS2) {
++        ILOG(@"[Z-PS2] core=%@ JIT=%d interpreterABI=%d", self.coreIdentifier, pvjit_acquired(), zInterpreter);
++    }
 +    if ((([self.coreIdentifier isEqualToString:@"armsx2.libretro.framework"] && !zInterpreter) ||
           [self.coreIdentifier isEqualToString:@"pcsx2.libretro.framework"] ||
           [self.coreIdentifier isEqualToString:@"cemu.libretro.framework"] ||
           [self.coreIdentifier isEqualToString:@"rpcs3.libretro.framework"]) && !pvjit_acquired()) {
-@@ -3627,6 +3632,18 @@ static bool thin_environment(unsigned cmd, void *data) {
+@@ -3613,6 +3681,12 @@ static bool thin_environment(unsigned cmd, void *data) {
+         return NO;
+     }
+ 
++#if TARGET_OS_IOS && !TARGET_OS_MACCATALYST
++    if ([self.coreIdentifier isEqualToString:@"play.libretro.framework"] &&
++        [[[NSBundle mainBundle] objectForInfoDictionaryKey:@"PVZEmulator"] boolValue]) {
++        z_prepare_play_audio_default();
++    }
++#endif
+     ILOG(@"ThinFrontend: loading core at %@", corePath);
+     _loadedCorePath = [corePath copy];
+     _dylibHandle = dlopen(corePath.UTF8String, RTLD_LOCAL | RTLD_LAZY);
+@@ -3627,6 +3701,18 @@ static bool thin_environment(unsigned cmd, void *data) {
          return NO;
      }
  
@@ -3691,8 +3959,306 @@ index d29d3fd59f3b171f9ed0eeaa4d5b75e81bbeb38f..afe061cab404b043c3e980c8e59d32d3
      // Resolve required symbols
      THIN_RESOLVE(_sym, _dylibHandle, retro_init);
      THIN_RESOLVE(_sym, _dylibHandle, retro_deinit);
+@@ -4126,6 +4212,11 @@ static NSString * const kThinArchiveExtractionDirectory = @"ThinLibretroContent"
+ #endif
+         ILOG(@"ThinFrontend: retro_load_game returned %d (%.2fs)",
+              loaded, CACurrentMediaTime() - _tLoad0);
++        if ([self.coreIdentifier isEqualToString:@"armsx2.libretro.framework"] ||
++            [self.coreIdentifier isEqualToString:@"pcsx2.libretro.framework"] ||
++            [self.coreIdentifier isEqualToString:@"play.libretro.framework"]) {
++            ILOG(@"[Z-PS2] core=%@ retro_load_game=%d elapsed=%.2fs", self.coreIdentifier, loaded, CACurrentMediaTime() - _tLoad0);
++        }
+         if (diagThinIsPPSSPP) {
+             ILOG(@"[PPSSPP-DIAG] ThinFrontend: retro_load_game returned %d (%.2fs)",
+                  loaded, CACurrentMediaTime() - _tLoad0);
+@@ -4259,7 +4350,8 @@ static NSString * const kThinArchiveExtractionDirectory = @"ThinLibretroContent"
+     [self loadBatterySaveData];
+     _stateCallsReady.store(true);
+ 
+-    ILOG(@"ThinFrontend: core started — %ux%u @ %.2f fps, audio %.0f Hz, saveStates: %@",
++    // AV metadata is the intended rate, not measured rendering performance.
++    ILOG(@"ThinFrontend: core started — %ux%u nominal %.2f fps, audio %.0f Hz, saveStates: %@",
+          _rawAVInfo.geometry.base_width,
+          _rawAVInfo.geometry.base_height,
+          _rawAVInfo.timing.fps,
+diff --git a/PVCoreBridgeRetro/Sources/PVLibRetro/ZPlayAnalogSafety.h b/PVCoreBridgeRetro/Sources/PVLibRetro/ZPlayAnalogSafety.h
+new file mode 100644
+index 0000000..d7ea585
+--- /dev/null
++++ b/PVCoreBridgeRetro/Sources/PVLibRetro/ZPlayAnalogSafety.h
+@@ -0,0 +1,16 @@
++#ifndef Z_PLAY_ANALOG_SAFETY_H
++#define Z_PLAY_ANALOG_SAFETY_H
++
++#include <stdint.h>
++
++// Play! converts a signed 16-bit axis via /255 and a signed 8-bit cast.
++// Full-scale values can overflow and both directions arrive as 0xff.
++// Keep the calibrated endpoints inside its signed range; the guest still
++// receives 0x03..0xfc, while center and ordinary values remain unchanged.
++static inline int16_t z_play_safe_axis(int16_t value) {
++    if (value > 32000) return 32000;
++    if (value < -32000) return -32000;
++    return value;
++}
++
++#endif
+diff --git a/PVCoreBridgeRetro/Sources/PVLibRetro/ZPlayAudioConfig.hpp b/PVCoreBridgeRetro/Sources/PVLibRetro/ZPlayAudioConfig.hpp
+new file mode 100644
+index 0000000..03bac6b
+--- /dev/null
++++ b/PVCoreBridgeRetro/Sources/PVLibRetro/ZPlayAudioConfig.hpp
+@@ -0,0 +1,43 @@
++#ifndef Z_PLAY_AUDIO_CONFIG_HPP
++#define Z_PLAY_AUDIO_CONFIG_HPP
++#include <string>
++
++namespace z_play_audio {
++constexpr const char *key = "audio.spublockcount";
++constexpr const char *old_setting = "<Preference Name=\"audio.spublockcount\" Type=\"integer\" Value=\"22\" />";
++constexpr const char *new_setting = "<Preference Name=\"audio.spublockcount\" Type=\"integer\" Value=\"44\" />";
++
++inline std::string fresh_config() {
++    return std::string("<Config>\n\t") + new_setting + "\n</Config>\n";
++}
++
++// The upstream XML serializer uses this exact line. Change only a single
++// canonical default, never reserialize the file or overwrite custom values.
++inline bool migrate_default(std::string &xml) {
++    const auto root = xml.find("<Config>");
++    const auto end = xml.find("</Config>");
++    const auto name = xml.find(key);
++    const auto setting = xml.find(old_setting);
++    if (root == std::string::npos || end == std::string::npos ||
++        setting == std::string::npos || name == std::string::npos ||
++        setting <= root || setting >= end ||
++        xml.find_first_not_of(" \t\r\n") != root ||
++        xml.find_first_not_of(" \t\r\n", end + 9) != std::string::npos ||
++        xml.find("<!--") != std::string::npos ||
++        xml.find(key, name + 1) != std::string::npos ||
++        xml.find("<Config>", root + 1) != std::string::npos ||
++        xml.find("</Config>", end + 1) != std::string::npos) return false;
++    const auto prior = xml.rfind('\n', setting);
++    const auto after = xml.find('\n', setting);
++    if (prior == std::string::npos || after == std::string::npos) return false;
++    if (xml.find_first_not_of(" \t\r", prior + 1) != setting) return false;
++    const auto tail = setting + std::string(old_setting).size();
++    if (xml.find_first_not_of(" \t\r", tail) != after) {
++        // find_first_not_of returns the newline if the rest of the line is space.
++        return false;
++    }
++    xml.replace(setting, std::string(old_setting).size(), new_setting);
++    return true;
++}
++}
++#endif
+diff --git a/Scripts/z-emulator/test_play_analog.py b/Scripts/z-emulator/test_play_analog.py
+new file mode 100644
+index 0000000..f4aefe4
+--- /dev/null
++++ b/Scripts/z-emulator/test_play_analog.py
+@@ -0,0 +1,54 @@
++"""Portable regression for the Play! axis endpoint guard."""
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++ROOT = Path(__file__).resolve().parents[2]
++FRONTEND = ROOT / "PVCoreBridgeRetro/Sources/PVLibRetro"
++
++
++class PlayAnalogSafetyTests(unittest.TestCase):
++    def test_production_clamp_all_int16_values(self):
++        # The actual production header must keep every intermediate input exact,
++        # preserve center and keep both endpoints within signed 8-bit conversion.
++        source = r'''
++#include "ZPlayAnalogSafety.h"
++#include <assert.h>
++int main(void) {
++    int16_t prior = z_play_safe_axis(-32768);
++    assert(prior == -32000);
++    for (int v=-32768; v<=32767; ++v) {
++        int16_t got = z_play_safe_axis((int16_t)v);
++        assert(got >= -32000 && got <= 32000 && got >= prior);
++        if (v >= -32000 && v <= 32000) assert(got == v);
++        float scaled = (float)got / 255.0f + 0.5f;
++        assert(scaled > -128.0f && scaled < 128.0f);
++        prior = got;
++    }
++    assert(z_play_safe_axis(0) == 0);
++    assert(z_play_safe_axis(32767) == 32000);
++    return 0;
++}
++'''
++        with tempfile.TemporaryDirectory() as temp:
++            d = Path(temp)
++            (d / "test.c").write_text(source)
++            subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
++                            "-I", str(FRONTEND), str(d / "test.c"), "-o", str(d / "test")],
++                           check=True)
++            subprocess.run([str(d / "test")], check=True)
++
++    def test_guard_in_libretro_callback_only_for_z_play_stick_axes(self):
++        text = (FRONTEND / "PVThinLibretroFrontend.mm").read_text()
++        callback = text.split("static int16_t thin_input_state(", 1)[1].split(
++            "// MARK: - Netpacket", 1)[0]
++        for token in ("_thinInputStatePort:port device:device index:index id:id",
++                      "RETRO_DEVICE_ANALOG", "RETRO_DEVICE_INDEX_ANALOG_RIGHT",
++                      "RETRO_DEVICE_ID_ANALOG_Y", '@"play.libretro.framework"',
++                      '@"PVZEmulator"', "return z_play_safe_axis(value);", "return value;"):
++            self.assertIn(token, callback)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/Scripts/z-emulator/test_play_audio_config.py b/Scripts/z-emulator/test_play_audio_config.py
+new file mode 100644
+index 0000000..4a933a7
+--- /dev/null
++++ b/Scripts/z-emulator/test_play_audio_config.py
+@@ -0,0 +1,63 @@
++"""Portable checks of the narrowly scoped Play! audio default migration."""
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++ROOT = Path(__file__).resolve().parents[2]
++FRONTEND = ROOT / "PVCoreBridgeRetro/Sources/PVLibRetro"
++
++
++class PlayAudioConfigTests(unittest.TestCase):
++    def test_portable_migration(self):
++        source = r'''
++#include "ZPlayAudioConfig.hpp"
++#include <cassert>
++#include <string>
++int main() {
++    using namespace z_play_audio;
++    auto fresh = fresh_config();
++    assert(fresh == "<Config>\n\t<Preference Name=\"audio.spublockcount\" Type=\"integer\" Value=\"44\" />\n</Config>\n");
++    const std::string other = "\t<Preference Name=\"ps2.mc0.directory.v2\" Type=\"path\" Value=\"/my-real-save\" />\r\n";
++    std::string legacy = std::string("<Config>\r\n\t") + old_setting + "\r\n" + other + "</Config>\r\n";
++    const auto expected = std::string("<Config>\r\n\t") + new_setting + "\r\n" + other + "</Config>\r\n";
++    assert(migrate_default(legacy) && legacy == expected);
++    assert(!migrate_default(legacy) && legacy == expected);
++    std::string custom = fresh; custom.replace(custom.find("44"), 2, "88");
++    const auto custom_copy = custom;
++    assert(!migrate_default(custom) && custom == custom_copy);
++    std::string duplicate = std::string("<Config>\n") + old_setting + "\n" + old_setting + "\n</Config>\n";
++    const auto dup_copy = duplicate;
++    assert(!migrate_default(duplicate) && duplicate == dup_copy);
++    std::string comment = std::string("<Config>\n<!--\n") + old_setting + "\n-->\n</Config>\n";
++    const auto comment_copy = comment;
++    assert(!migrate_default(comment) && comment == comment_copy);
++    std::string malformed = std::string("<Config>\n") + old_setting + "\n";
++    const auto malformed_copy = malformed;
++    assert(!migrate_default(malformed) && malformed == malformed_copy);
++    std::string missing = "<Config>\n</Config>\n";
++    assert(!migrate_default(missing));
++}
++'''
++        with tempfile.TemporaryDirectory() as temp:
++            d = Path(temp)
++            (d / "test.cpp").write_text(source)
++            subprocess.run(["c++", "-std=c++11", "-Wall", "-Wextra", "-Werror",
++                            "-I", str(FRONTEND), str(d / "test.cpp"), "-o", str(d / "test")],
++                           check=True)
++            subprocess.run([str(d / "test")], check=True)
++
++    def test_guard_before_dlopen(self):
++        text = (FRONTEND / "PVThinLibretroFrontend.mm").read_text()
++        load = text.split("- (BOOL)loadCoreAtPath:", 1)[1]
++        self.assertLess(load.index("z_prepare_play_audio_default();"),
++                        load.index("dlopen(corePath.UTF8String"))
++        self.assertIn('@"play.libretro.framework"', load[:load.index("z_prepare_play_audio_default();")])
++        self.assertIn('@"PVZEmulator"', load[:load.index("z_prepare_play_audio_default();")])
++        self.assertIn('NSDataWritingAtomic', text)
++        self.assertIn('@"Play Data Files"', text)
++        self.assertIn('@"config.xml"', text)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/PVLibrary/Sources/PVLibrary/Database/Realm Database/RomDatabase+Saves.swift b/PVLibrary/Sources/PVLibrary/Database/Realm Database/RomDatabase+Saves.swift
+index 7968bba..f45a918 100644
+--- a/PVLibrary/Sources/PVLibrary/Database/Realm Database/RomDatabase+Saves.swift	
++++ b/PVLibrary/Sources/PVLibrary/Database/Realm Database/RomDatabase+Saves.swift	
+@@ -5,6 +5,7 @@
+ //  Created by Joseph Mattiello on 11/30/24.
+ //
+ 
++import Foundation
+ import PVCoreBridge
+ import PVFileSystem
+ import PVLogging
+@@ -58,7 +59,7 @@ extension RomDatabase: SaveStatePersistenceServiceProtocol {
+ 
+             // Purge old auto-saves beyond the keep limit
+             if isAutosave {
+-                self.cleanupOldAutoSaves(for: game, realm: realm)
++                self.cleanupOldAutoSaves(for: game, coreIdentifier: coreIdentifier, realm: realm)
+             }
+         }
+ 
+@@ -84,19 +85,20 @@ extension RomDatabase: SaveStatePersistenceServiceProtocol {
+         return saveStateID
+     }
+ 
+-    /// Retain only the five most recent auto-saves for `game`, deleting the rest.
++    /// Retain the five most recent auto-saves per core in Z (per game otherwise).
+     ///
+     /// Must be called from within an active Realm write transaction context.
+     /// The caller-supplied `realm` is the same instance used for the enclosing
+     /// write, avoiding a redundant `Realm()` constructor call on the write thread.
+-    private func cleanupOldAutoSaves(for game: PVGame, realm: Realm) {
++    private func cleanupOldAutoSaves(for game: PVGame, coreIdentifier: String, realm: Realm) {
+         guard let autoSaves = game.thaw()?.autoSaves else { return }
+-        if autoSaves.count > 5 {
+-            let savesToDelete = Array(autoSaves.sorted(byKeyPath: "date", ascending: false).suffix(from: 5))
+-            for saveState in savesToDelete {
+-                DLOG("cleanupOldAutoSaves: deleting old save '\(saveState.id)' dated \(saveState.date)")
+-                realm.delete(saveState)
+-            }
++        let isZ = Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true
++        let savesToDelete = ZSaveStateCorePolicy.expired(
++            autoSaves.sorted(byKeyPath: "date", ascending: false),
++            coreID: isZ ? coreIdentifier : nil, identifier: { $0.core?.identifier })
++        for saveState in savesToDelete {
++            DLOG("cleanupOldAutoSaves: deleting old save '\(saveState.id)' dated \(saveState.date)")
++            realm.delete(saveState)
+         }
+     }
+ }
+diff --git a/PVLibrary/Sources/PVLibrary/Database/ZSaveStateCorePolicy.swift b/PVLibrary/Sources/PVLibrary/Database/ZSaveStateCorePolicy.swift
+new file mode 100644
+index 0000000..20a7a57
+--- /dev/null
++++ b/PVLibrary/Sources/PVLibrary/Database/ZSaveStateCorePolicy.swift
+@@ -0,0 +1,20 @@
++import Foundation
++
++/// Save states are emulator-specific; autosave retention must never prune
++/// another core's history just because the game was opened using this core.
++public enum ZSaveStateCorePolicy {
++    /// Records arrive in newest-first order from the database.
++    public static func matching<Record, Records: Sequence>(
++        _ records: Records, coreID: String?, identifier: (Record) -> String?
++    ) -> [Record] where Records.Element == Record {
++        guard let coreID else { return Array(records) }
++        return records.filter { identifier($0) == coreID }
++    }
++
++    public static func expired<Record, Records: Sequence>(
++        _ records: Records, coreID: String?, keep: Int = 5,
++        identifier: (Record) -> String?
++    ) -> [Record] where Records.Element == Record {
++        Array(matching(records, coreID: coreID, identifier: identifier).dropFirst(max(keep, 0)))
++    }
++}
 diff --git a/PVLibrary/Sources/PVLibrary/DirectoryWatcher/ArchiveExtractor.swift b/PVLibrary/Sources/PVLibrary/DirectoryWatcher/ArchiveExtractor.swift
-index 0df3c76463a65ae9bf1df942902babc37511c24f..1633051b81d6ac6fd57150d8ee737976660e913c 100644
+index 0df3c76..1633051 100644
 --- a/PVLibrary/Sources/PVLibrary/DirectoryWatcher/ArchiveExtractor.swift
 +++ b/PVLibrary/Sources/PVLibrary/DirectoryWatcher/ArchiveExtractor.swift
 @@ -51,7 +51,7 @@ class ZipExtractor: ArchiveExtractor {
@@ -3715,7 +4281,7 @@ index 0df3c76463a65ae9bf1df942902babc37511c24f..1633051b81d6ac6fd57150d8ee737976
 +    }
 +}
 diff --git a/PVLibrary/Sources/PVLibrary/DirectoryWatcher/DirectoryWatcher.swift b/PVLibrary/Sources/PVLibrary/DirectoryWatcher/DirectoryWatcher.swift
-index 148c0ebcffc8e72eb0ab9e6957ec29217e7b3625..19c921b035a76e4d66ee87fba6ec749a84c2c0bb 100644
+index 148c0eb..19c921b 100644
 --- a/PVLibrary/Sources/PVLibrary/DirectoryWatcher/DirectoryWatcher.swift
 +++ b/PVLibrary/Sources/PVLibrary/DirectoryWatcher/DirectoryWatcher.swift
 @@ -123,6 +123,7 @@ public final class DirectoryWatcher: ObservableObject {
@@ -3786,7 +4352,7 @@ index 148c0ebcffc8e72eb0ab9e6957ec29217e7b3625..19c921b035a76e4d66ee87fba6ec749a
              let (shouldKeepAsIs, systemID) = await zipChecker.shouldKeepArchiveAsIs(filePath)
  
 diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter+Utils.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter+Utils.swift
-index 68371fe2dc72d20e1b7521c35d4cadf010d76bbf..64b90add0dfd5d0d1637429e6a6d156d0bead171 100644
+index 68371fe..64b90ad 100644
 --- a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter+Utils.swift
 +++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter+Utils.swift
 @@ -122,6 +122,8 @@ extension GameImporter {
@@ -3799,7 +4365,7 @@ index 68371fe2dc72d20e1b7521c35d4cadf010d76bbf..64b90add0dfd5d0d1637429e6a6d156d
          // MD5 is only needed in step 3 if faster checks fail
  
 diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift
-index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..adbc0fce537f8d3652bb99b428a5b9b08ed153f2 100644
+index cbb0357..adbc0fc 100644
 --- a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift
 +++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift
 @@ -420,7 +420,7 @@ public final class GameImporter: GameImporting, ObservableObject {
@@ -4058,7 +4624,7 @@ index cbb03577dde5c3c77f72c7ed66ab78efd2e9267f..adbc0fce537f8d3652bb99b428a5b9b0
                  // Update file type to game/cdRom based on system
                  if let pvSystem = PVSystem.all.first(where: { $0.identifier == matchingSystem.rawValue }) {
 diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterDatabaseService.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterDatabaseService.swift
-index 78fb3de23b8d3cffd439d404331df381d1b3e159..7995d1026c2c6c88498cdcfd39a125a508036bcd 100644
+index 78fb3de..7995d10 100644
 --- a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterDatabaseService.swift
 +++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterDatabaseService.swift
 @@ -107,8 +107,8 @@ class GameImporterDatabaseService : GameImporterDatabaseServicing {
@@ -4156,7 +4722,7 @@ index 78fb3de23b8d3cffd439d404331df381d1b3e159..7995d1026c2c6c88498cdcfd39a125a5
      }
  }
 diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterFileService.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterFileService.swift
-index 8c991ab24fceb8e326daa30f3bd1dfb7c05af0ba..dc2e0ee9e68be37a647696fbca570f285f6b2b7d 100644
+index 8c991ab..dc2e0ee 100644
 --- a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterFileService.swift
 +++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterFileService.swift
 @@ -111,6 +111,30 @@ class GameImporterFileService : GameImporterFileServicing {
@@ -4191,7 +4757,7 @@ index 8c991ab24fceb8e326daa30f3bd1dfb7c05af0ba..dc2e0ee9e68be37a647696fbca570f28
          var potentialBiosMatches = Set<PVBIOS>()
          let allBiosEntries = PVEmulatorConfiguration.biosEntries
 diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterSystemsService.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterSystemsService.swift
-index fb8df7a9142c5744a55b1ac19a3cd050fdd1d6e0..5fc55318065ba841ffc0b105e8b6c2714baf82ae 100644
+index fb8df7a..5fc5531 100644
 --- a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterSystemsService.swift
 +++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporterSystemsService.swift
 @@ -137,10 +137,20 @@ class GameImporterSystemsService: GameImporterSystemsServicing {
@@ -4229,7 +4795,7 @@ index fb8df7a9142c5744a55b1ac19a3cd050fdd1d6e0..5fc55318065ba841ffc0b105e8b6c271
          let hasKnownExtension = !fileExtension.isEmpty && !systemIdentifiers.isEmpty
 diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZArchiveImportSelection.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZArchiveImportSelection.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..2b2a720120da0be4c3d194ee10a1ab698a795461
+index 0000000..2b2a720
 --- /dev/null
 +++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZArchiveImportSelection.swift
 @@ -0,0 +1,31 @@
@@ -4266,7 +4832,7 @@ index 0000000000000000000000000000000000000000..2b2a720120da0be4c3d194ee10a1ab69
 +}
 diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZPS2BIOSProbe.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZPS2BIOSProbe.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..141f80c385d1edf9b3bd594908ce9d9e0e1eb877
+index 0000000..141f80c
 --- /dev/null
 +++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZPS2BIOSProbe.swift
 @@ -0,0 +1,42 @@
@@ -4314,7 +4880,7 @@ index 0000000000000000000000000000000000000000..141f80c385d1edf9b3bd594908ce9d9e
 +}
 diff --git a/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZPlayStationDiscProbe.swift b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZPlayStationDiscProbe.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..e2e14577821bad0144f9f904dec1e30f8a8c8447
+index 0000000..e2e1457
 --- /dev/null
 +++ b/PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/ZPlayStationDiscProbe.swift
 @@ -0,0 +1,116 @@
@@ -4435,7 +5001,7 @@ index 0000000000000000000000000000000000000000..e2e14577821bad0144f9f904dec1e30f
 +    }
 +}
 diff --git a/PVUI/Package.swift b/PVUI/Package.swift
-index ed6591a915d6aff75a8f7b8c196f4c543f6b334b..289b8e0fc222b96168ea49f9f0a987565e39fce4 100644
+index ed6591a..289b8e0 100644
 --- a/PVUI/Package.swift
 +++ b/PVUI/Package.swift
 @@ -345,6 +345,7 @@ let package = Package(
@@ -4447,7 +5013,7 @@ index ed6591a915d6aff75a8f7b8c196f4c543f6b334b..289b8e0fc222b96168ea49f9f0a98756
                  .copy("Resources/roadmap.json"),
                  .process("Resources/en.lproj"),
 diff --git a/PVUI/Sources/PVSwiftUI/App Delegate/MainUI/ContentView.swift b/PVUI/Sources/PVSwiftUI/App Delegate/MainUI/ContentView.swift
-index c6c1f9cb19251ff0951058c705fbf63f1ed352e0..42b683c9034a104d65679700b0f6fa76ee4f2808 100644
+index c6c1f9c..42b683c 100644
 --- a/PVUI/Sources/PVSwiftUI/App Delegate/MainUI/ContentView.swift	
 +++ b/PVUI/Sources/PVSwiftUI/App Delegate/MainUI/ContentView.swift	
 @@ -17,19 +17,20 @@ public struct ContentView: View {
@@ -4484,7 +5050,7 @@ index c6c1f9cb19251ff0951058c705fbf63f1ed352e0..42b683c9034a104d65679700b0f6fa76
  
      public var body: some View {
 diff --git a/PVUI/Sources/PVSwiftUI/App Delegate/MainUI/MainView.swift b/PVUI/Sources/PVSwiftUI/App Delegate/MainUI/MainView.swift
-index f4710814dabd8f6391ad8e83d9412aeb72509790..5fa96cfb8bee75c550e3e9942f8753baa21f1646 100644
+index f471081..5fa96cf 100644
 --- a/PVUI/Sources/PVSwiftUI/App Delegate/MainUI/MainView.swift	
 +++ b/PVUI/Sources/PVSwiftUI/App Delegate/MainUI/MainView.swift	
 @@ -7,6 +7,9 @@
@@ -4529,7 +5095,7 @@ index f4710814dabd8f6391ad8e83d9412aeb72509790..5fa96cfb8bee75c550e3e9942f8753ba
  
      // MARK: - Platform Content
 diff --git a/PVUI/Sources/PVSwiftUI/App Delegate/Scenes/EmulationScene/EmulatorScene.swift b/PVUI/Sources/PVSwiftUI/App Delegate/Scenes/EmulationScene/EmulatorScene.swift
-index 16f660eb3df4f00870f6a073a663717d0a3cc0bf..12541bfc437debd521bb3386e48a8eefda959654 100644
+index 16f660e..12541bf 100644
 --- a/PVUI/Sources/PVSwiftUI/App Delegate/Scenes/EmulationScene/EmulatorScene.swift	
 +++ b/PVUI/Sources/PVSwiftUI/App Delegate/Scenes/EmulationScene/EmulatorScene.swift	
 @@ -177,6 +177,17 @@ struct EmulatorContainerView: UIViewControllerRepresentable {
@@ -4551,7 +5117,7 @@ index 16f660eb3df4f00870f6a073a663717d0a3cc0bf..12541bfc437debd521bb3386e48a8eef
          if availableCores.count == 1, let singleCore = availableCores.first {
              ILOG("EmulatorContainerView: System has only one core (\(singleCore.projectName)), using it automatically")
 diff --git a/PVUI/Sources/PVSwiftUI/Consoles/GameCellModel.swift b/PVUI/Sources/PVSwiftUI/Consoles/GameCellModel.swift
-index ffef30bf24ae780aad99647e852bb85622ff6971..20cdcaba98f8abac25af3e5079512930f5a55f11 100644
+index ffef30b..20cdcab 100644
 --- a/PVUI/Sources/PVSwiftUI/Consoles/GameCellModel.swift
 +++ b/PVUI/Sources/PVSwiftUI/Consoles/GameCellModel.swift
 @@ -23,6 +23,9 @@ public struct GameCellModel: Identifiable, Hashable {
@@ -4606,7 +5172,7 @@ index ffef30bf24ae780aad99647e852bb85622ff6971..20cdcaba98f8abac25af3e5079512930
          "systemShortName",
          "systemIdentifier",
 diff --git a/PVUI/Sources/PVSwiftUI/Home/HomeViewModel.swift b/PVUI/Sources/PVSwiftUI/Home/HomeViewModel.swift
-index 74260a5eaa08a331a3fb37dd343a41d9d82070d2..6fc18b5b22d5e0314116514760ce08ce2d0c4d7b 100644
+index 74260a5..6fc18b5 100644
 --- a/PVUI/Sources/PVSwiftUI/Home/HomeViewModel.swift
 +++ b/PVUI/Sources/PVSwiftUI/Home/HomeViewModel.swift
 @@ -24,6 +24,7 @@ final class HomeViewModel: ObservableObject {
@@ -4671,7 +5237,7 @@ index 74260a5eaa08a331a3fb37dd343a41d9d82070d2..6fc18b5b22d5e0314116514760ce08ce
                  if let recents { self.recentlyPlayedModels = recents }
 diff --git a/PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift b/PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..103c0ac026053b242d18d07741856251355942d3
+index 0000000..103c0ac
 --- /dev/null
 +++ b/PVUI/Sources/PVSwiftUI/Home/ZCoverFlowLibrary.swift
 @@ -0,0 +1,554 @@
@@ -5231,7 +5797,7 @@ index 0000000000000000000000000000000000000000..103c0ac026053b242d18d07741856251
 +#endif
 diff --git a/PVUI/Sources/PVSwiftUI/Home/ZPlayerProfile.swift b/PVUI/Sources/PVSwiftUI/Home/ZPlayerProfile.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..55c7c3304180646180a1bbba922f109785eee23f
+index 0000000..55c7c33
 --- /dev/null
 +++ b/PVUI/Sources/PVSwiftUI/Home/ZPlayerProfile.swift
 @@ -0,0 +1,100 @@
@@ -5337,7 +5903,7 @@ index 0000000000000000000000000000000000000000..55c7c3304180646180a1bbba922f1097
 +#endif
 diff --git a/PVUI/Sources/PVSwiftUI/Home/ZShelfMotion.swift b/PVUI/Sources/PVSwiftUI/Home/ZShelfMotion.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..b68b0545f091fe6f49c1a21e8b9f7e70c9757ca1
+index 0000000..b68b054
 --- /dev/null
 +++ b/PVUI/Sources/PVSwiftUI/Home/ZShelfMotion.swift
 @@ -0,0 +1,43 @@
@@ -5386,7 +5952,7 @@ index 0000000000000000000000000000000000000000..b68b0545f091fe6f49c1a21e8b9f7e70
 +}
 diff --git a/PVUI/Sources/PVSwiftUI/Home/ZTowerScene.swift b/PVUI/Sources/PVSwiftUI/Home/ZTowerScene.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..27cd4056381ce791674837bb669f44e8f29548bb
+index 0000000..27cd405
 --- /dev/null
 +++ b/PVUI/Sources/PVSwiftUI/Home/ZTowerScene.swift
 @@ -0,0 +1,341 @@
@@ -5733,13 +6299,13 @@ index 0000000000000000000000000000000000000000..27cd4056381ce791674837bb669f44e8
 +#endif
 diff --git a/PVUI/Sources/PVSwiftUI/Resources/ZStartup/README.txt b/PVUI/Sources/PVSwiftUI/Resources/ZStartup/README.txt
 new file mode 100644
-index 0000000000000000000000000000000000000000..8117764b2542257477b1d0eae29df2236348adb0
+index 0000000..8117764
 --- /dev/null
 +++ b/PVUI/Sources/PVSwiftUI/Resources/ZStartup/README.txt
 @@ -0,0 +1 @@
 +Optional personal startup audio: ZStartup.m4a. Do not add recordings to a public repository without permission. The app also recognizes ZStartup.m4a in its Documents directory.
 diff --git a/PVUI/Sources/PVSwiftUI/RootView/LiveContainerGamePicker.swift b/PVUI/Sources/PVSwiftUI/RootView/LiveContainerGamePicker.swift
-index 9c1032893e1c8ee2f4f8e9b71a47e62977ce5641..78f7dee6580ac8df3f55f5b5ebee0e52096fd425 100644
+index 9c10328..78f7dee 100644
 --- a/PVUI/Sources/PVSwiftUI/RootView/LiveContainerGamePicker.swift
 +++ b/PVUI/Sources/PVSwiftUI/RootView/LiveContainerGamePicker.swift
 @@ -22,7 +22,7 @@ extension View {
@@ -5752,7 +6318,7 @@ index 9c1032893e1c8ee2f4f8e9b71a47e62977ce5641..78f7dee6580ac8df3f55f5b5ebee0e52
              sheet(isPresented: isPresented) {
                  LiveContainerGamePicker(types: types) { urls in
 diff --git a/PVUI/Sources/PVSwiftUI/RootView/PVLibraryRootView.swift b/PVUI/Sources/PVSwiftUI/RootView/PVLibraryRootView.swift
-index abe3cd871480734791279b4b4644bf9fa53574ee..822bfc38903746bff57e356d63c452a63ad945f7 100644
+index abe3cd8..822bfc3 100644
 --- a/PVUI/Sources/PVSwiftUI/RootView/PVLibraryRootView.swift
 +++ b/PVUI/Sources/PVSwiftUI/RootView/PVLibraryRootView.swift
 @@ -27,6 +27,12 @@ public struct PVLibraryRootView: View {
@@ -5943,7 +6509,7 @@ index abe3cd871480734791279b4b4644bf9fa53574ee..822bfc38903746bff57e356d63c452a6
  
      @ViewBuilder
 diff --git a/PVUI/Sources/PVUIBase/ArtworkLoader.swift b/PVUI/Sources/PVUIBase/ArtworkLoader.swift
-index dd5a4ad714e8403a01509de5c52d53a2715592f0..f7d43823dd29190b5ea5de243a4000057903d07a 100644
+index dd5a4ad..f7d4382 100644
 --- a/PVUI/Sources/PVUIBase/ArtworkLoader.swift
 +++ b/PVUI/Sources/PVUIBase/ArtworkLoader.swift
 @@ -34,18 +34,40 @@ public class ArtworkLoader: ObservableObject {
@@ -6103,7 +6669,7 @@ index dd5a4ad714e8403a01509de5c52d53a2715592f0..f7d43823dd29190b5ea5de243a400005
      }
  
 diff --git a/PVUI/Sources/PVUIBase/Game Library/PVGameLibraryUpdatesController.swift b/PVUI/Sources/PVUIBase/Game Library/PVGameLibraryUpdatesController.swift
-index d779ac55b32eacadd2ec954a7937dd8fd13ee34c..55dccdb174e55a62642106fc4e055f3b44cc6540 100644
+index d779ac5..55dccdb 100644
 --- a/PVUI/Sources/PVUIBase/Game Library/PVGameLibraryUpdatesController.swift	
 +++ b/PVUI/Sources/PVUIBase/Game Library/PVGameLibraryUpdatesController.swift	
 @@ -814,10 +814,115 @@ extension PVGameLibraryUpdatesController: ConflictsController {
@@ -6226,17 +6792,17 @@ index d779ac55b32eacadd2ec954a7937dd8fd13ee34c..55dccdb174e55a62642106fc4e055f3b
      }
  
 diff --git a/PVUI/Sources/PVUIBase/GameLaunching/GameLaunchingViewController.swift b/PVUI/Sources/PVUIBase/GameLaunching/GameLaunchingViewController.swift
-index 0f386e959536b45a0b95883287763198fa6f9df1..55213bf76294ae1e4e7b4cbad8a4035aeecfb64a 100644
+index 0f386e9..368c448 100644
 --- a/PVUI/Sources/PVUIBase/GameLaunching/GameLaunchingViewController.swift
 +++ b/PVUI/Sources/PVUIBase/GameLaunching/GameLaunchingViewController.swift
-@@ -1112,9 +1112,37 @@ extension GameLaunchingViewController where Self: UIViewController {
+@@ -1112,9 +1112,43 @@ extension GameLaunchingViewController where Self: UIViewController {
                  ILOG("Using passed-in core: \(core.projectName)")
              }
  
 -            // If no save state passed in or no core determined, use the unified flow
 -            // The unified flow handles both core selection AND save state selection
 -            if selectedCore == nil || (selectedSaveState == nil && !Defaults[.autoLoadSaves]) {
-+            // Z is one-tap: choose a compatible core and latest local state automatically.
++            // Z is one-tap: choose a compatible core and auto-resume only when safe.
 +            if ZGameAutosaveSettings.isZ {
 +                if selectedCore == nil {
 +                    let choice = ZAutomaticLaunch.resolve(game)
@@ -6262,7 +6828,13 @@ index 0f386e959536b45a0b95883287763198fa6f9df1..55213bf76294ae1e4e7b4cbad8a4035a
 +                    selectedCore = safeCore
 +                }
 +                if selectedSaveState == nil, let chosenCore = selectedCore {
-+                    selectedSaveState = ZAutomaticLaunch.latestLocalSave(for: game, coreID: chosenCore.identifier)
++                    if ZAutomaticLaunchPolicy.allowsAutomaticStateRestore(coreID: chosenCore.identifier) {
++                        selectedSaveState = ZAutomaticLaunch.latestLocalSave(for: game, coreID: chosenCore.identifier)
++                    } else {
++                        // Preserve saves and explicit manual restoration, but avoid an endless
++                        // black-screen launch loop when Play! restores EE and loses GS output.
++                        ILOG("[Z-PS2] automatic state restore skipped for \(chosenCore.identifier): graphics restore not verified")
++                    }
 +                }
 +                skipLegacySaveStatePrompt = true
 +            } else if selectedCore == nil || (selectedSaveState == nil && !Defaults[.autoLoadSaves]) {
@@ -6270,7 +6842,7 @@ index 0f386e959536b45a0b95883287763198fa6f9df1..55213bf76294ae1e4e7b4cbad8a4035a
                  // Check if user preference allows skipping the UI
                  let shouldAskToLoadSave = Defaults[.askToAutoLoad]
                  let shouldAutoLoadSave = Defaults[.autoLoadSaves]
-@@ -1170,6 +1198,9 @@ extension GameLaunchingViewController where Self: UIViewController {
+@@ -1170,6 +1204,9 @@ extension GameLaunchingViewController where Self: UIViewController {
              // the core level is unaffected. The core uses its default fallback if JIT
              // is unavailable.
              switch jitRecommendation {
@@ -6282,7 +6854,7 @@ index 0f386e959536b45a0b95883287763198fa6f9df1..55213bf76294ae1e4e7b4cbad8a4035a
              case .showRequiredWarning, .showRecommendedPrompt, .showPerformanceNotice:
 diff --git a/PVUI/Sources/PVUIBase/GameLaunching/ZAutomaticLaunch.swift b/PVUI/Sources/PVUIBase/GameLaunching/ZAutomaticLaunch.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..124701224c49ae1898ea108a8aca2c1063bfc132
+index 0000000..1247012
 --- /dev/null
 +++ b/PVUI/Sources/PVUIBase/GameLaunching/ZAutomaticLaunch.swift
 @@ -0,0 +1,78 @@
@@ -6366,10 +6938,10 @@ index 0000000000000000000000000000000000000000..124701224c49ae1898ea108a8aca2c10
 +}
 diff --git a/PVUI/Sources/PVUIBase/GameLaunching/ZAutomaticLaunchPolicy.swift b/PVUI/Sources/PVUIBase/GameLaunching/ZAutomaticLaunchPolicy.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..9caab25d02a881086387504d5f6974084d5a5032
+index 0000000..58ecaa5
 --- /dev/null
 +++ b/PVUI/Sources/PVUIBase/GameLaunching/ZAutomaticLaunchPolicy.swift
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,53 @@
 +import Foundation
 +
 +/// Deterministic, testable policy for Z's one-tap PlayStation game launch.
@@ -6379,6 +6951,13 @@ index 0000000000000000000000000000000000000000..9caab25d02a881086387504d5f697408
 +        case jitRequired
 +        case biosRequired
 +        case unavailable
++    }
++
++    /// Play! Linux guest tests restored EE RAM but lost GS video after loading a state.
++    /// Keep one-tap cold boot and all saved files until a fixed iOS core is verified.
++    /// This only governs implicit restoration, not deliberate manual load or autosave creation.
++    public static func allowsAutomaticStateRestore(coreID: String) -> Bool {
++        coreID != "play.libretro.framework"
 +    }
 +
 +    public static func choose(system: String, available: [String], preferences: [String],
@@ -6394,7 +6973,11 @@ index 0000000000000000000000000000000000000000..9caab25d02a881086387504d5f697408
 +                guard hasPS2BIOS else { return .biosRequired }
 +                supported = [all[0]]
 +            } else {
-+                supported = hasPS2BIOS ? all : ["play.libretro.framework"]
++                // The rebuilt ARMSX2 core is interpreter-only. If JIT is
++                // actually available, prefer the genuine JIT-capable alternatives
++                // unless the user selected ARMSX2 or a local save requires it.
++                let jitPreferred = interpreterCoreReady ? [all[1], all[2], all[0]] : all
++                supported = hasPS2BIOS ? jitPreferred : ["play.libretro.framework"]
 +                if !hasPS2BIOS && !available.contains("play.libretro.framework") { return .biosRequired }
 +            }
 +        case "com.provenance.psx":
@@ -6412,8 +6995,36 @@ index 0000000000000000000000000000000000000000..9caab25d02a881086387504d5f697408
 +        return .unavailable
 +    }
 +}
+diff --git a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorControllerProtocol.swift b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorControllerProtocol.swift
+index 1c1f8f0..f177a3f 100644
+--- a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorControllerProtocol.swift
++++ b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorControllerProtocol.swift
+@@ -293,13 +293,18 @@ public extension PVEmualatorControllerProtocol {
+          }
+          */
+ 
+-        guard game.lastAutosaveAge == nil || game.lastAutosaveAge! > PVPrimitives.minutes(1) else {
+-            ILOG("Last autosave is too new to make new one")
++        let activeCoreID = ZGameAutosaveSettings.isZ ? (core.coreIdentifier ?? "") : nil
++        let latestAutosave = ZSaveStateCorePolicy.matching(
++            game.autoSaves, coreID: activeCoreID, identifier: { $0.core?.identifier }).first
++        if let latestAutosave, -latestAutosave.date.timeIntervalSinceNow <= PVPrimitives.minutes(1) {
++            ILOG("Last autosave for this core is too new to make new one")
+             throw SaveStateError.ineligibleError
+         }
+-
+-        if let latestManualSaveState = game.saveStates.sorted(byKeyPath: "date", ascending: true).last, (latestManualSaveState.date.timeIntervalSinceNow * -1) < PVPrimitives.minutes(1) {
+-            ILOG("Latest manual save state is too recent to make a new auto save")
++        let latestSaveState = ZSaveStateCorePolicy.matching(
++            game.saveStates.sorted(byKeyPath: "date", ascending: false),
++            coreID: activeCoreID, identifier: { $0.core?.identifier }).first
++        if let latestSaveState, -latestSaveState.date.timeIntervalSinceNow < PVPrimitives.minutes(1) {
++            ILOG("Latest save state for this core is too recent to make a new auto save")
+             throw SaveStateError.ineligibleError
+         }
+         let image = captureScreenshot()
 diff --git a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Achievements.swift b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Achievements.swift
-index a46c3d7342a68026fa932e1867612c52a475040d..a8cb40e7a6cc16f7534156e49c6a9281f7587f76 100644
+index a46c3d7..a8cb40e 100644
 --- a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Achievements.swift
 +++ b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Achievements.swift
 @@ -290,6 +290,26 @@ public extension PVEmulatorViewController {
@@ -6459,7 +7070,7 @@ index a46c3d7342a68026fa932e1867612c52a475040d..a8cb40e7a6cc16f7534156e49c6a9281
          let showToast = Defaults[.retroAchievementsToastsEnabled]
          let playSound = Defaults[.retroAchievementsSoundEnabled]
 diff --git a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Menus.swift b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Menus.swift
-index 5ebe5a3e6e666fc579a5af875869c5e193145bd1..2e7c191450d7ef72a42c09e09e4155bda3e46042 100644
+index 5ebe5a3..2e7c191 100644
 --- a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Menus.swift
 +++ b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Menus.swift
 @@ -79,6 +79,38 @@ extension PVEmulatorViewController {
@@ -6502,7 +7113,7 @@ index 5ebe5a3e6e666fc579a5af875869c5e193145bd1..2e7c191450d7ef72a42c09e09e4155bd
          var actions = GameSpeed.allCases.map { speed in
              PVAlertAction(speed.description) {
 diff --git a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Saves.swift b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Saves.swift
-index ae3409810ee031f28791f5ddd91ea08b2b6926f8..0d3cd35446e894ccb217226c34b41d4bfe5d744a 100644
+index ae34098..0d3cd35 100644
 --- a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Saves.swift
 +++ b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController+Saves.swift
 @@ -24,13 +24,46 @@ public extension PVEmulatorViewController {
@@ -6555,7 +7166,7 @@ index ae3409810ee031f28791f5ddd91ea08b2b6926f8..0d3cd35446e894ccb217226c34b41d4b
                  }
                  let image = self.captureScreenshot()
 diff --git a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController.swift b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController.swift
-index 0f32b260c2b7543d44398131dcb02fdd9f487f7a..ae492837ba6d7773e8af3febbdae65154e87e855 100644
+index 0f32b26..ae49283 100644
 --- a/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController.swift
 +++ b/PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorViewController.swift
 @@ -1555,7 +1555,7 @@ final class PVEmulatorViewController: PVEmulatorViewControllerRootClass, Emulato
@@ -6586,7 +7197,7 @@ index 0f32b260c2b7543d44398131dcb02fdd9f487f7a..ae492837ba6d7773e8af3febbdae6515
                  // Tapping "Record Game" causes the app to resign active while
                  // RPScreenRecorder shows its system UI. Attempting a Realm
 diff --git a/PVUI/Sources/PVUIBase/PVEmulatorVC/PauseTileMenuView.swift b/PVUI/Sources/PVUIBase/PVEmulatorVC/PauseTileMenuView.swift
-index 925ab0a029febce2313f53260672e687f50df56f..efc0db780eeb94f0e405e6ad6cf17fe92c1461ae 100644
+index 925ab0a..efc0db7 100644
 --- a/PVUI/Sources/PVUIBase/PVEmulatorVC/PauseTileMenuView.swift
 +++ b/PVUI/Sources/PVUIBase/PVEmulatorVC/PauseTileMenuView.swift
 @@ -684,7 +684,7 @@ struct PauseTileMenuView: View {
@@ -6629,7 +7240,7 @@ index 925ab0a029febce2313f53260672e687f50df56f..efc0db780eeb94f0e405e6ad6cf17fe9
              }
              return
 diff --git a/PVUI/Sources/PVUIBase/PVEmulatorVC/PauseTileMenuViewModel.swift b/PVUI/Sources/PVUIBase/PVEmulatorVC/PauseTileMenuViewModel.swift
-index 969f0e32f53c9d844ad57c4ed9fe1af1dc1b3898..30a621207af96feb5de6f2427103cdd269ce1da3 100644
+index 969f0e3..4ced84d 100644
 --- a/PVUI/Sources/PVUIBase/PVEmulatorVC/PauseTileMenuViewModel.swift
 +++ b/PVUI/Sources/PVUIBase/PVEmulatorVC/PauseTileMenuViewModel.swift
 @@ -119,6 +119,7 @@ final class PauseTileMenuViewModel: ObservableObject {
@@ -6685,16 +7296,27 @@ index 969f0e32f53c9d844ad57c4ed9fe1af1dc1b3898..30a621207af96feb5de6f2427103cdd2
          settingsTiles.append(PauseMenuTile(
              id: "logViewer",
              icon: "doc.text.magnifyingglass",
-@@ -1141,7 +1149,7 @@ final class PauseTileMenuViewModel: ObservableObject {
+@@ -1141,10 +1149,16 @@ final class PauseTileMenuViewModel: ObservableObject {
          let twoMinutes: TimeInterval = 120
          let oneMinute: TimeInterval = 60
          let minimumPlayTime: TimeInterval = 60 * 2
 -        var result = Defaults[.autoSave]
 +        var result = emulatorVC.automaticSaveEnabled
          result = result && abs((game.lastPlayed ?? Date()).timeIntervalSinceNow) > minimumPlayTime
-         result = result && (game.lastAutosaveAge ?? twoMinutes) > oneMinute
-         result = result && abs((!game.isInvalidated ? game.saveStates.sorted(byKeyPath: "date", ascending: true).last?.date.timeIntervalSinceNow : nil) ?? twoMinutes) > oneMinute
-@@ -1447,9 +1455,9 @@ private extension PauseTileMenuViewModel {
+-        result = result && (game.lastAutosaveAge ?? twoMinutes) > oneMinute
+-        result = result && abs((!game.isInvalidated ? game.saveStates.sorted(byKeyPath: "date", ascending: true).last?.date.timeIntervalSinceNow : nil) ?? twoMinutes) > oneMinute
++        let activeCoreID = ZGameAutosaveSettings.isZ ? (emulatorVC.core.coreIdentifier ?? "") : nil
++        let latestAutosave = ZSaveStateCorePolicy.matching(
++            game.autoSaves, coreID: activeCoreID, identifier: { $0.core?.identifier }).first
++        let latestSave = ZSaveStateCorePolicy.matching(
++            game.saveStates.sorted(byKeyPath: "date", ascending: false),
++            coreID: activeCoreID, identifier: { $0.core?.identifier }).first
++        result = result && abs(latestAutosave?.date.timeIntervalSinceNow ?? twoMinutes) > oneMinute
++        result = result && abs(latestSave?.date.timeIntervalSinceNow ?? twoMinutes) > oneMinute
+         result = result && emulatorVC.core.supportsSaveStates
+         return result
+     }
+@@ -1447,9 +1461,9 @@ private extension PauseTileMenuViewModel {
      }
  
      /// Builds the timed auto-save control tile with quick interval/off choices.
@@ -6707,7 +7329,7 @@ index 969f0e32f53c9d844ad57c4ed9fe1af1dc1b3898..30a621207af96feb5de6f2427103cdd2
          let intervalMinutes = max(1, Int((interval / AutoSaveIntervalRules.secondsPerMinute).rounded()))
          // Same presets as Settings on tvOS; a value set with the iOS slider is listed too.
          let lpOptions: [PauseMenuTileLongPressOption] = [
-@@ -1468,7 +1476,7 @@ private extension PauseTileMenuViewModel {
+@@ -1468,7 +1482,7 @@ private extension PauseTileMenuViewModel {
          return PauseMenuTile(
              id: "autoSaveState",
              icon: timedEnabled ? "clock.arrow.circlepath" : "clock.badge.xmark",
@@ -6718,7 +7340,7 @@ index 969f0e32f53c9d844ad57c4ed9fe1af1dc1b3898..30a621207af96feb5de6f2427103cdd2
              isEnabled: isEnabled,
 diff --git a/PVUI/Sources/PVUIBase/PVEmulatorVC/ZEarnedAchievements.swift b/PVUI/Sources/PVUIBase/PVEmulatorVC/ZEarnedAchievements.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..556c6e68d6e6b77a770b22f482db945f291383e2
+index 0000000..556c6e6
 --- /dev/null
 +++ b/PVUI/Sources/PVUIBase/PVEmulatorVC/ZEarnedAchievements.swift
 @@ -0,0 +1,64 @@
@@ -6788,7 +7410,7 @@ index 0000000000000000000000000000000000000000..556c6e68d6e6b77a770b22f482db945f
 +}
 diff --git a/PVUI/Sources/PVUIBase/PVEmulatorVC/ZGameAutosaveSettings.swift b/PVUI/Sources/PVUIBase/PVEmulatorVC/ZGameAutosaveSettings.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..3ddc549e417b69e2a25385e9321abd8937fb9cd9
+index 0000000..3ddc549
 --- /dev/null
 +++ b/PVUI/Sources/PVUIBase/PVEmulatorVC/ZGameAutosaveSettings.swift
 @@ -0,0 +1,35 @@
@@ -6829,7 +7451,7 @@ index 0000000000000000000000000000000000000000..3ddc549e417b69e2a25385e9321abd89
 +}
 diff --git a/PVUI/Sources/PVUIBase/Resources/DefaultSkins/Z-DualShock.deltaskin/info.json b/PVUI/Sources/PVUIBase/Resources/DefaultSkins/Z-DualShock.deltaskin/info.json
 new file mode 100644
-index 0000000000000000000000000000000000000000..3b24618d7cdc7c7fd70c7a5db8c900ae6fb2658f
+index 0000000..a63b951
 --- /dev/null
 +++ b/PVUI/Sources/PVUIBase/Resources/DefaultSkins/Z-DualShock.deltaskin/info.json
 @@ -0,0 +1,1136 @@
@@ -6865,7 +7487,7 @@ index 0000000000000000000000000000000000000000..3b24618d7cdc7c7fd70c7a5db8c900ae
 +                "height": 432
 +              },
 +              "placement": "controller",
-+              "maintainAspectRatio": true
++              "maintainAspectRatio": false
 +            }
 +          ],
 +          "items": [
@@ -7151,7 +7773,7 @@ index 0000000000000000000000000000000000000000..3b24618d7cdc7c7fd70c7a5db8c900ae
 +                "height": 500
 +              },
 +              "placement": "controller",
-+              "maintainAspectRatio": true
++              "maintainAspectRatio": false
 +            }
 +          ],
 +          "items": [
@@ -7428,7 +8050,7 @@ index 0000000000000000000000000000000000000000..3b24618d7cdc7c7fd70c7a5db8c900ae
 +                "height": 432
 +              },
 +              "placement": "controller",
-+              "maintainAspectRatio": true
++              "maintainAspectRatio": false
 +            }
 +          ],
 +          "items": [
@@ -7714,7 +8336,7 @@ index 0000000000000000000000000000000000000000..3b24618d7cdc7c7fd70c7a5db8c900ae
 +                "height": 500
 +              },
 +              "placement": "controller",
-+              "maintainAspectRatio": true
++              "maintainAspectRatio": false
 +            }
 +          ],
 +          "items": [
@@ -7971,7 +8593,7 @@ index 0000000000000000000000000000000000000000..3b24618d7cdc7c7fd70c7a5db8c900ae
 +}
 diff --git a/PVUI/Sources/PVUIBase/Resources/DefaultSkins/Z-DualShock.deltaskin/landscape.svg b/PVUI/Sources/PVUIBase/Resources/DefaultSkins/Z-DualShock.deltaskin/landscape.svg
 new file mode 100644
-index 0000000000000000000000000000000000000000..bae07b9f33e528194294aec2662a3148d3cbf91c
+index 0000000..bae07b9
 --- /dev/null
 +++ b/PVUI/Sources/PVUIBase/Resources/DefaultSkins/Z-DualShock.deltaskin/landscape.svg
 @@ -0,0 +1,6 @@
@@ -7984,7 +8606,7 @@ index 0000000000000000000000000000000000000000..bae07b9f33e528194294aec2662a3148
 \ No newline at end of file
 diff --git a/PVUI/Sources/PVUIBase/Resources/DefaultSkins/Z-DualShock.deltaskin/portrait.svg b/PVUI/Sources/PVUIBase/Resources/DefaultSkins/Z-DualShock.deltaskin/portrait.svg
 new file mode 100644
-index 0000000000000000000000000000000000000000..278b13c8773b56ffe4687a79ec00d4f1355ea869
+index 0000000..278b13c
 --- /dev/null
 +++ b/PVUI/Sources/PVUIBase/Resources/DefaultSkins/Z-DualShock.deltaskin/portrait.svg
 @@ -0,0 +1,6 @@
@@ -8439,7 +9061,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/Models/DeltaSkinInputHandler.swift b/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/Models/DeltaSkinInputHandler.swift
-index 713117d1750af0ee3f9e9477126ba2efee783376..e1a2defa94e15b6d3ed6bbd10abb692250180096 100644
+index 713117d..e1a2def 100644
 --- a/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/Models/DeltaSkinInputHandler.swift
 +++ b/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/Models/DeltaSkinInputHandler.swift
 @@ -581,6 +581,13 @@ open class DeltaSkinInputHandler: ObservableObject {
@@ -8457,7 +9079,7 @@ index 713117d1750af0ee3f9e9477126ba2efee783376..e1a2defa94e15b6d3ed6bbd10abb6922
          // Momentary press — release immediately so the core registers the toggle edge
          DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
 diff --git a/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/SkinKitSetup.swift b/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/SkinKitSetup.swift
-index 3503c9ec5f305c5241005cbbfb64be960011b897..43b4049f8b04a8dabc85645288d67f4d77c8f1bc 100644
+index 3503c9e..43b4049 100644
 --- a/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/SkinKitSetup.swift
 +++ b/PVUI/Sources/PVUIBase/SwiftUI/DeltaSkins/SkinKitSetup.swift
 @@ -120,6 +120,24 @@ public enum SkinKitSetup {
@@ -8487,7 +9109,7 @@ index 3503c9ec5f305c5241005cbbfb64be960011b897..43b4049f8b04a8dabc85645288d67f4d
      private static func configureRendering() {
 diff --git a/PVUI/Tests/PVSwiftUITests/ZGenreTests.swift b/PVUI/Tests/PVSwiftUITests/ZGenreTests.swift
 new file mode 100644
-index 0000000000000000000000000000000000000000..2a6be4b0c4e58964c0bb65b1b61112a822af4977
+index 0000000..2a6be4b
 --- /dev/null
 +++ b/PVUI/Tests/PVSwiftUITests/ZGenreTests.swift
 @@ -0,0 +1,27 @@
@@ -8519,7 +9141,7 @@ index 0000000000000000000000000000000000000000..2a6be4b0c4e58964c0bb65b1b61112a8
 +}
 +#endif
 diff --git a/Provenance/Main UI/ProvenanceApp.swift b/Provenance/Main UI/ProvenanceApp.swift
-index a8a031dab36fe21a6750bd1d8e28a171c793f8ec..8d5f481ae7d82b9d9c03fde308d319d8970e947e 100644
+index a8a031d..8d5f481 100644
 --- a/Provenance/Main UI/ProvenanceApp.swift	
 +++ b/Provenance/Main UI/ProvenanceApp.swift	
 @@ -23,6 +23,14 @@ import PVDevHarness
@@ -21775,7 +22397,7 @@ HcmV?d00001
 
 diff --git a/Provenance/Resources/Assets-Lite.xcassets/ZAppIcon.appiconset/Contents.json b/Provenance/Resources/Assets-Lite.xcassets/ZAppIcon.appiconset/Contents.json
 new file mode 100644
-index 0000000000000000000000000000000000000000..7140563583a209df2e1515c4177e85428b7417f2
+index 0000000..7140563
 --- /dev/null
 +++ b/Provenance/Resources/Assets-Lite.xcassets/ZAppIcon.appiconset/Contents.json
 @@ -0,0 +1,14 @@
@@ -21795,7 +22417,7 @@ index 0000000000000000000000000000000000000000..7140563583a209df2e1515c4177e8542
 +}
 diff --git a/README-Z.md b/README-Z.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..0f0ad36c83ae2090161a42962c3073e2450cee76
+index 0000000..0f0ad36
 --- /dev/null
 +++ b/README-Z.md
 @@ -0,0 +1,62 @@
@@ -21863,218 +22485,210 @@ index 0000000000000000000000000000000000000000..0f0ad36c83ae2090161a42962c3073e2
 +Статус: исходники изменены и проверены структурно, но Apple SDK-компиляция и реальный запуск ещё не выполнены.
 diff --git a/Scripts/z-emulator/armsx2-interpreter.patch.b64 b/Scripts/z-emulator/armsx2-interpreter.patch.b64
 new file mode 100644
-index 0000000000000000000000000000000000000000..82f928ff7cfd4ccecc9e8f5b9d57d744fa5324de
+index 0000000..ddd9258
 --- /dev/null
 +++ b/Scripts/z-emulator/armsx2-interpreter.patch.b64
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,197 @@
 +ZGlmZiAtLWdpdCBhL0NNYWtlTGlzdHMudHh0IGIvQ01ha2VMaXN0cy50eHQKaW5kZXggMDQyMTFk
-+YTI3OWYxNzg0YTBlZmE1NTgxNTQ4MGVmMGUxODdlZWQzZC4uZTJlMTU0ZTliZjllZDE3ODRmYTc4
-+OGZjMjk1Yjc2YmQxOTVkYjFlZiAxMDA2NDQKLS0tIGEvQ01ha2VMaXN0cy50eHQKKysrIGIvQ01h
-+a2VMaXN0cy50eHQKQEAgLTEyLDYgKzEyLDE0IEBAIGVuZGlmKCkKIAogIyBQcm9qZWN0IE5hbWUK
-+IHByb2plY3QoUGNzeDIgQyBDWFgpCitvcHRpb24oWl9JTlRFUlBSRVRFUl9DT1JFICJCdWlsZCBa
-+J3Mgc3RyaWN0bHkgaW50ZXJwcmV0ZXItb25seSBBcHBsZSBtb2JpbGUgY29yZSIgT0ZGKQoraWYo
-+Wl9JTlRFUlBSRVRFUl9DT1JFKQorICAgIGlmKE5PVCBDTUFLRV9TWVNURU1fTkFNRSBTVFJFUVVB
-+TCAiaU9TIikKKyAgICAgICAgbWVzc2FnZShGQVRBTF9FUlJPUiAiWiBpbnRlcnByZXRlciBjb3Jl
-+IGN1cnJlbnRseSB0YXJnZXRzIGlQaG9uZU9TIG9ubHkiKQorICAgIGVuZGlmKCkKKyAgICBhZGRf
-+Y29tcGlsZV9kZWZpbml0aW9ucyhaX0lOVEVSUFJFVEVSX0NPUkU9MSkKK2VuZGlmKCkKKwogCiAj
-+IFZhcmlhYmxlIHRvIGNoZWNrIHRoYXQgcGVvcGxlIHVzZSB0aGUgZ29vZCBmaWxlCiBzZXQoVE9Q
-+X0NNQUtFX1dBU19TT1VSQ0VEIFRSVUUpCmRpZmYgLS1naXQgYS9jb21tb24vRGFyd2luL0Rhcndp
-+bk1pc2MuY3BwIGIvY29tbW9uL0Rhcndpbi9EYXJ3aW5NaXNjLmNwcAppbmRleCAwODU0YjgwNGUy
-+NmFiZDIzM2Q5OTdjOGJkNWRiYzg3MWI3YmI1ODZkLi4yYzcxZDRhOTIwZTc1NDU5OTI2YTMzYmEw
-+MDQ4MzgwMmYzNGQ2NTBiIDEwMDY0NAotLS0gYS9jb21tb24vRGFyd2luL0Rhcndpbk1pc2MuY3Bw
-+CisrKyBiL2NvbW1vbi9EYXJ3aW4vRGFyd2luTWlzYy5jcHAKQEAgLTU4Myw3ICs1ODMsMTEgQEAg
-+bmFtZXNwYWNlCiAKIGludCBEYXJ3aW5NaXNjOjppUFNYMl9DUkFTSF9ESUFHID0gMDsKIGludCBE
-+YXJ3aW5NaXNjOjppUFNYMl9SRUNfRElBRyA9IDA7CisjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVS
-+X0NPUkUpCitpbnQgRGFyd2luTWlzYzo6aVBTWDJfRk9SQ0VfRUVfSU5URVJQID0gMTsKKyNlbHNl
-+CiBpbnQgRGFyd2luTWlzYzo6aVBTWDJfRk9SQ0VfRUVfSU5URVJQID0gMDsKKyNlbmRpZgogaW50
-+IERhcndpbk1pc2M6OmlQU1gyX0ZPUkNFX0pJVF9WRVJJRlkgPSAwOwogaW50IERhcndpbk1pc2M6
-+OmlQU1gyX0NBTExfVEdUX1g5ID0gMDsKIGludCBEYXJ3aW5NaXNjOjppUFNYMl9DUkFTSF9QQUNL
-+ID0gMDsKQEAgLTgwOCw2ICs4MTIsOSBAQCB2b2lkIERhcndpbk1pc2M6OlRyeUphaWxicmVha0pJ
-+VENoZWNraW4oKQogCiBib29sIERhcndpbk1pc2M6OklzSklUQXZhaWxhYmxlKCkKIHsKKyNpZiBk
-+ZWZpbmVkKFpfSU5URVJQUkVURVJfQ09SRSkKKwlyZXR1cm4gZmFsc2U7CisjZW5kaWYKICNpZiBU
-+QVJHRVRfT1NfU0lNVUxBVE9SCiAJcmV0dXJuIHRydWU7CiAjZWxpZiBUQVJHRVRfT1NfSVBIT05F
-+CkBAIC0xMDM4LDYgKzEwNDUsOSBAQCBzdGF0aWMgdm9pZCBKSVQyNkRldGFjaCh2b2lkKQogCiB2
-+b2lkKiBEYXJ3aW5NaXNjOjpNbWFwQ29kZUR1YWxNYXAoc2l6ZV90IHNpemUpCiB7CisjaWYgZGVm
-+aW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisJcmV0dXJuIG51bGxwdHI7CisjZW5kaWYKICNpZiAh
-+VEFSR0VUX09TX0lQSE9ORSB8fCBUQVJHRVRfT1NfU0lNVUxBVE9SCiAJLy8gW2ppdC10cmFuc3Bs
-+YW50XSBDSS1vbmx5IHRlc3QgaG9vazogQVJNU1gyX0ZPUkNFX0RVQUxfTUFQPTEgb24gbWFjT1MK
-+IAkvLyBidWlsZHMgdGhlIGlPUy1zdHlsZSB2bV9yZW1hcCBSVyBhbGlhcyAoZ19jb2RlX3J3X29m
-+ZnNldCAhPSAwKSBpbnN0ZWFkCmRpZmYgLS1naXQgYS9wY3N4Mi1saWJyZXRyby9NYWluLmNwcCBi
-+L3Bjc3gyLWxpYnJldHJvL01haW4uY3BwCmluZGV4IDU4MTExZGRmMjViZDFmMDdlYzg1MWVmMzEx
-+YmFkNzcwZGRhMDJkNzguLmMxOTFlYTdjZGRlYTMzOWZjNjQ5YzMzNjU3N2YzNjZiYmYxNjFjNjQg
-+MTAwNjQ0Ci0tLSBhL3Bjc3gyLWxpYnJldHJvL01haW4uY3BwCisrKyBiL3Bjc3gyLWxpYnJldHJv
-+L01haW4uY3BwCkBAIC02OSw2ICs2OSwxMiBAQAogI2luY2x1ZGUgInBjc3gyL0FjaGlldmVtZW50
-+cy5oIgogI2luY2x1ZGUgInBjc3gyL0NEVkQvQ0RWRGNvbW1vbi5oIgogI2luY2x1ZGUgInBjc3gy
-+L0dTLmgiCisjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisjaWYgZGVmaW5lZChFTkFC
-+TEVfVlVMS0FOKSB8fCBkZWZpbmVkKEVOQUJMRV9PUEVOR0wpCisjZXJyb3IgWiBpbnRlcnByZXRl
-+ciBjb3JlIG11c3QgdXNlIGl0cyBoZWFkbGVzcyBNZXRhbCBwYXRoCisjZW5kaWYKKyNpbmNsdWRl
-+ICJwY3N4Mi9HUy9SZW5kZXJlcnMvQ29tbW9uL1pJbnRlcnByZXRlckZyYW1lLmgiCisjZW5kaWYK
-+ICNpZmRlZiBFTkFCTEVfVlVMS0FOCiAjaW5jbHVkZSAicGNzeDIvR1MvUmVuZGVyZXJzL1Z1bGth
-+bi9HU0RldmljZVZLLmgiCiAjaW5jbHVkZSAicGNzeDIvR1MvUmVuZGVyZXJzL1Z1bGthbi9WS0xp
-+YnJldHJvLmgiCkBAIC0xNzgyLDYgKzE3ODgsMTAgQEAgc3RhdGljIHZvaWQgT25Db250ZXh0RGVz
-+dHJveSh2b2lkKQogLy8gbGlicmV0cm8gQVBJCiAvLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8v
-+Ly8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLwogCisjaWYgZGVm
-+aW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCitleHRlcm4gIkMiIF9fYXR0cmlidXRlX18oKHZpc2li
-+aWxpdHkoImRlZmF1bHQiKSkpIHVuc2lnbmVkIHpfYXJtc3gyX2ludGVycHJldGVyX2FiaSh2b2lk
-+KSB7IHJldHVybiAxOyB9CisjZW5kaWYKKwogUkVUUk9fQVBJIHVuc2lnbmVkIHJldHJvX2FwaV92
-+ZXJzaW9uKHZvaWQpCiB7CiAJcmV0dXJuIFJFVFJPX0FQSV9WRVJTSU9OOwpAQCAtMTk4OSw2ICsx
-+OTk5LDEwIEBAIFJFVFJPX0FQSSB2b2lkIHJldHJvX2dldF9zeXN0ZW1fYXZfaW5mbyhzdHJ1Y3Qg
-+cmV0cm9fc3lzdGVtX2F2X2luZm8qIGluZm8pCiAJaW5mby0+Z2VvbWV0cnkuYmFzZV9oZWlnaHQg
-+PSBMaWJyZXRyb0NvcmU6OmtGcmFtZUhlaWdodDsKIAlpbmZvLT5nZW9tZXRyeS5tYXhfd2lkdGgg
-+PSBMaWJyZXRyb0NvcmU6OmtGcmFtZVdpZHRoOwogCWluZm8tPmdlb21ldHJ5Lm1heF9oZWlnaHQg
-+PSBMaWJyZXRyb0NvcmU6OmtGcmFtZUhlaWdodDsKKyNpZiBkZWZpbmVkKFpfSU5URVJQUkVURVJf
-+Q09SRSkKKyAgICBpbmZvLT5nZW9tZXRyeS5iYXNlX3dpZHRoID0gaW5mby0+Z2VvbWV0cnkubWF4
-+X3dpZHRoID0gWkludGVycHJldGVyRnJhbWU6OndpZHRoOworICAgIGluZm8tPmdlb21ldHJ5LmJh
-+c2VfaGVpZ2h0ID0gaW5mby0+Z2VvbWV0cnkubWF4X2hlaWdodCA9IFpJbnRlcnByZXRlckZyYW1l
-+OjpoZWlnaHQ7CisjZW5kaWYKICNpZmRlZiBFTkFCTEVfVlVMS0FOCiAJaW5mby0+Z2VvbWV0cnku
-+bWF4X3dpZHRoID0gVktMaWJyZXRybzo6a01heENhbnZhc1dpZHRoOwogCWluZm8tPmdlb21ldHJ5
-+Lm1heF9oZWlnaHQgPSBWS0xpYnJldHJvOjprTWF4Q2FudmFzSGVpZ2h0OwpAQCAtMjAxMCw2ICsy
-+MDI0LDkgQEAgUkVUUk9fQVBJIHZvaWQgcmV0cm9fcmVzZXQodm9pZCkKIAogUkVUUk9fQVBJIGJv
-+b2wgcmV0cm9fbG9hZF9nYW1lKGNvbnN0IHN0cnVjdCByZXRyb19nYW1lX2luZm8qIGdhbWUpCiB7
-+CisjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisgICAgWkludGVycHJldGVyRnJhbWU6
-+OlJlc2V0KCk7CisjZW5kaWYKIAkvLyBUaGUgZnJvbnRlbmQgYXNrcyBmb3IgdGhlIHJhdGUgYWdh
-+aW4gd2l0aCBlYWNoIGdhbWUuCiAJc19mcm9udGVuZF9mcHMgPSBzX2Fubm91bmNlZF9mcHMgPSBr
-+SW5pdGlhbEZyYW1lUmF0ZTsKIApAQCAtMjI4NSw4ICsyMzAyLDEwIEBAIFJFVFJPX0FQSSBib29s
-+IHJldHJvX2xvYWRfZ2FtZShjb25zdCBzdHJ1Y3QgcmV0cm9fZ2FtZV9pbmZvKiBnYW1lKQogCX0K
-+IAllbHNlCiAJewotCQlsb2dfY2IoUkVUUk9fTE9HX0VSUk9SLAotCQkJIk5vIGhhcmR3YXJlIGNv
-+bnRleHQgdGhpcyBjb3JlIGNhbiB1c2U7IGZhbGxpbmcgYmFjayB0byBOdWxsIEdTLiBOb3RoaW5n
-+IHdpbGwgYmUgZHJhd24uXG4iKTsKKyNpZiAhZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisg
-+ICAgICAgIGxvZ19jYihSRVRST19MT0dfRVJST1IsCisgICAgICAgICAgICAiTm8gaGFyZHdhcmUg
-+Y29udGV4dCB0aGlzIGNvcmUgY2FuIHVzZTsgZmFsbGluZyBiYWNrIHRvIE51bGwgR1MuIE5vdGhp
-+bmcgd2lsbCBiZSBkcmF3bi5cbiIpOworI2VuZGlmCiAJfQogCiAJaWYgKCFzb2Z0d2FyZSAmJiBn
-+cmFudGVkICE9IHN0YXRpY19jYXN0PEdTUmVuZGVyZXJUeXBlPihyZW5kZXJlcl9zZXR0aW5nKSkK
-+QEAgLTIzMDgsNiArMjMyNywxNCBAQCBSRVRST19BUEkgYm9vbCByZXRyb19sb2FkX2dhbWUoY29u
-+c3Qgc3RydWN0IHJldHJvX2dhbWVfaW5mbyogZ2FtZSkKIAkJVk1NYW5hZ2VyOjpJbnRlcm5hbDo6
-+TG9hZFN0YXJ0dXBTZXR0aW5ncygpOwogCX0KIAorI2lmIGRlZmluZWQoWl9JTlRFUlBSRVRFUl9D
-+T1JFKQorICAgIHsKKyAgICAgICAgYXV0byBsb2NrID0gSG9zdDo6R2V0U2V0dGluZ3NMb2NrKCk7
-+CisgICAgICAgIHNfYmFzZV9zZXR0aW5ncy0+U2V0SW50VmFsdWUoIkVtdUNvcmUvR1MiLCAiUmVu
-+ZGVyZXIiLCBzdGF0aWNfY2FzdDxpbnQ+KEdTUmVuZGVyZXJUeXBlOjpNZXRhbCkpOworICAgICAg
-+ICBzX2Jhc2Vfc2V0dGluZ3MtPlNldEZsb2F0VmFsdWUoIkVtdUNvcmUvR1MiLCAidXBzY2FsZV9t
-+dWx0aXBsaWVyIiwgMS4wZik7CisgICAgICAgIFZNTWFuYWdlcjo6SW50ZXJuYWw6OkxvYWRTdGFy
-+dHVwU2V0dGluZ3MoKTsKKyAgICB9CisjZW5kaWYKIAlTeXNNZW1vcnk6OlJlc2VydmVNZW1vcnko
-+KTsKIAogCUxpYnJldHJvQ29yZTo6c19jcHVfdGhyZWFkID0gc3RkOjp0aHJlYWQoW3BhcmFtcyA9
-+IHN0ZDo6bW92ZShwYXJhbXMpXSgpIG11dGFibGUgewpAQCAtMjMxOSw2ICsyMzQ2LDE1IEBAIFJF
-+VFJPX0FQSSBib29sIHJldHJvX2xvYWRfZ2FtZShjb25zdCBzdHJ1Y3QgcmV0cm9fZ2FtZV9pbmZv
-+KiBnYW1lKQogCXdoaWxlICghTGlicmV0cm9Db3JlOjpzX2NwdV90aHJlYWRfaW5pdGlhbGl6ZWQu
-+bG9hZChzdGQ6Om1lbW9yeV9vcmRlcl9hY3F1aXJlKSkKIAkJc3RkOjp0aGlzX3RocmVhZDo6c2xl
-+ZXBfZm9yKHN0ZDo6Y2hyb25vOjptaWxsaXNlY29uZHMoMSkpOwogCisjaWYgZGVmaW5lZChaX0lO
-+VEVSUFJFVEVSX0NPUkUpCisgICAgaWYgKCFMaWJyZXRyb0NvcmU6OnNfdm1fdGhyZWFkX3J1bm5p
-+bmcubG9hZChzdGQ6Om1lbW9yeV9vcmRlcl9hY3F1aXJlKSkKKyAgICB7CisgICAgICAgIGlmIChM
-+aWJyZXRyb0NvcmU6OnNfY3B1X3RocmVhZC5qb2luYWJsZSgpKSBMaWJyZXRyb0NvcmU6OnNfY3B1
-+X3RocmVhZC5qb2luKCk7CisgICAgICAgIExpYnJldHJvQ29yZTo6c19jcHVfdGhyZWFkX2luaXRp
-+YWxpemVkLnN0b3JlKGZhbHNlLCBzdGQ6Om1lbW9yeV9vcmRlcl9yZWxlYXNlKTsKKyAgICAgICAg
-+bG9nX2NiKFJFVFJPX0xPR19FUlJPUiwgIlogaW50ZXJwcmV0ZXIgQ1BVIGluaXRpYWxpemF0aW9u
-+IGZhaWxlZC5cbiIpOworICAgICAgICByZXR1cm4gZmFsc2U7CisgICAgfQorI2VuZGlmCiAJcmV0
-+dXJuIHRydWU7CiB9CiAKQEAgLTIzNjQsNiArMjQwMCw5IEBAIFJFVFJPX0FQSSB2b2lkIHJldHJv
-+X3VubG9hZF9nYW1lKHZvaWQpCiAjZW5kaWYKIAlMaWJyZXRyb0NvcmU6OnNfY29udGV4dF9yZWFk
-+eS5zdG9yZShmYWxzZSwgc3RkOjptZW1vcnlfb3JkZXJfcmVsZWFzZSk7CiAJTGlicmV0cm9Db3Jl
-+OjpzX2NwdV90aHJlYWRfaW5pdGlhbGl6ZWQuc3RvcmUoZmFsc2UsIHN0ZDo6bWVtb3J5X29yZGVy
-+X3JlbGVhc2UpOworI2lmIGRlZmluZWQoWl9JTlRFUlBSRVRFUl9DT1JFKQorICAgIFpJbnRlcnBy
-+ZXRlckZyYW1lOjpSZXNldCgpOworI2VuZGlmCiB9CiAKIFJFVFJPX0FQSSB2b2lkIHJldHJvX3J1
-+bih2b2lkKQpAQCAtMjU1MCw5ICsyNTg5LDE5IEBAIFJFVFJPX0FQSSB2b2lkIHJldHJvX3J1bih2
-+b2lkKQogCX0KIAllbHNlCiAJewotCQkvLyBOdWxsLUdTIGZhbGxiYWNrOiBwbGFjZWhvbGRlciBz
-+b2Z0d2FyZSBmcmFtZS4KLQkJdmlkZW9fY2IoTGlicmV0cm9Db3JlOjpzX2ZyYW1lX2J1ZmZlci5k
-+YXRhKCksIExpYnJldHJvQ29yZTo6a0ZyYW1lV2lkdGgsCi0JCQlMaWJyZXRyb0NvcmU6OmtGcmFt
-+ZUhlaWdodCwgTGlicmV0cm9Db3JlOjprRnJhbWVXaWR0aCAqIHNpemVvZih1MzIpKTsKKyNpZiBk
-+ZWZpbmVkKFpfSU5URVJQUkVURVJfQ09SRSkKKyAgICAgICAgdW5zaWduZWQgdyA9IFpJbnRlcnBy
-+ZXRlckZyYW1lOjp3aWR0aCwgaCA9IFpJbnRlcnByZXRlckZyYW1lOjpoZWlnaHQ7CisgICAgICAg
-+IHN0ZDo6dmVjdG9yPHUzMj4gcGl4ZWxzOworICAgICAgICBpZiAoWkludGVycHJldGVyRnJhbWU6
-+OlRha2UodywgaCwgcGl4ZWxzKSkgeworICAgICAgICAgICAgdmlkZW9fY2IocGl4ZWxzLmRhdGEo
-+KSwgdywgaCwgdyAqIHNpemVvZih1MzIpKTsKKyAgICAgICAgfSBlbHNlIHsKKyAgICAgICAgICAg
-+IHZpZGVvX2NiKG51bGxwdHIsIHcsIGgsIDApOworICAgICAgICB9CisjZWxzZQorICAgICAgICAv
-+LyBOdWxsLUdTIGZhbGxiYWNrOiBwbGFjZWhvbGRlciBzb2Z0d2FyZSBmcmFtZS4KKyAgICAgICAg
-+dmlkZW9fY2IoTGlicmV0cm9Db3JlOjpzX2ZyYW1lX2J1ZmZlci5kYXRhKCksIExpYnJldHJvQ29y
-+ZTo6a0ZyYW1lV2lkdGgsCisgICAgICAgICAgICAgICAgIExpYnJldHJvQ29yZTo6a0ZyYW1lSGVp
-+Z2h0LCBMaWJyZXRyb0NvcmU6OmtGcmFtZVdpZHRoICogc2l6ZW9mKHUzMikpOworI2VuZGlmCiAJ
-+fQogCiAJLy8gUEFML05UU0M6IHJldHJvX2dldF9zeXN0ZW1fYXZfaW5mbyBydW5zIGJlZm9yZSB0
-+aGUgVk0gYm9vdHMsIHNvIHRoZQpkaWZmIC0tZ2l0IGEvcGNzeDIvR1MvUmVuZGVyZXJzL0NvbW1v
-+bi9HU1JlbmRlcmVyLmNwcCBiL3Bjc3gyL0dTL1JlbmRlcmVycy9Db21tb24vR1NSZW5kZXJlci5j
-+cHAKaW5kZXggZjQyMjY1YjlkOTk2ZjYyYTY2NzAyNzQwMGU2YmNlNDU4NjU0NDEwMi4uZWMwNjVk
-+MjA0ZTVhMmNkZmI2OTA1YWI2ZDgzM2NjNTVkODQwYzNkNyAxMDA2NDQKLS0tIGEvcGNzeDIvR1Mv
-+UmVuZGVyZXJzL0NvbW1vbi9HU1JlbmRlcmVyLmNwcAorKysgYi9wY3N4Mi9HUy9SZW5kZXJlcnMv
-+Q29tbW9uL0dTUmVuZGVyZXIuY3BwCkBAIC00LDYgKzQsOSBAQAogI2luY2x1ZGUgIkltR3VpL0Z1
-+bGxzY3JlZW5VSS5oIgogI2luY2x1ZGUgIkltR3VpL0ltR3VpTWFuYWdlci5oIgogI2luY2x1ZGUg
-+IkdTL1JlbmRlcmVycy9Db21tb24vR1NSZW5kZXJlci5oIgorI2lmIGRlZmluZWQoWl9JTlRFUlBS
-+RVRFUl9DT1JFKQorI2luY2x1ZGUgIkdTL1JlbmRlcmVycy9Db21tb24vWkludGVycHJldGVyRnJh
-+bWUuaCIKKyNlbmRpZgogI2luY2x1ZGUgIkdTL1JlbmRlcmVycy9Db21tb24vR1NGaWVsZFNoaWZ0
-+UG9saWN5LmgiCiAjaW5jbHVkZSAiR1MvUmVuZGVyZXJzL0NvbW1vbi9HU0ludGVybGFjZU1vZGVQ
-+b2xpY3kuaCIKICNpbmNsdWRlICJHUy9SZW5kZXJlcnMvQ29tbW9uL0dTUHJlc2VudGF0aW9uUG9s
-+aWN5LmgiCkBAIC0xNDQyLDYgKzE0NDUsMTkgQEAgdm9pZCBHU1JlbmRlcmVyOjpWU3luYyh1MzIg
-+ZmllbGQsIGJvb2wgcmVnaXN0ZXJzX3dyaXR0ZW4sIGJvb2wgaWRsZV9mcmFtZSkKIAlpZiAobV9z
-+aG93X2F0X3ZzeW5jKQogCQlTaG93RmllbGQoKm1fc2hvd19hdF92c3luYyk7CiAKKyNpZiBkZWZp
-+bmVkKFpfSU5URVJQUkVURVJfQ09SRSkKKyAgICBpZiAoZ19nc19kZXZpY2UgJiYgZ19nc19kZXZp
-+Y2UtPkdldFJlbmRlckFQSSgpID09IFJlbmRlckFQSTo6TWV0YWwgJiYKKyAgICAgICAgZ19nc19k
-+ZXZpY2UtPkdldFdpbmRvd0luZm8oKS50eXBlID09IFdpbmRvd0luZm86OlR5cGU6OlN1cmZhY2Vs
-+ZXNzICYmCisgICAgICAgIGdfZ3NfZGV2aWNlLT5HZXRDdXJyZW50KCkpCisgICAgeworICAgICAg
-+ICB1MzIgdyA9IDAsIGggPSAwOworICAgICAgICBzdGQ6OnZlY3Rvcjx1MzI+IHJnYmE7CisgICAg
-+ICAgIGlmIChTYXZlU25hcHNob3RUb01lbW9yeShaSW50ZXJwcmV0ZXJGcmFtZTo6d2lkdGgsIFpJ
-+bnRlcnByZXRlckZyYW1lOjpoZWlnaHQsCisgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
-+ICB0cnVlLCBmYWxzZSwgJncsICZoLCAmcmdiYSkpCisgICAgICAgICAgICBaSW50ZXJwcmV0ZXJG
-+cmFtZTo6UHVibGlzaCh3LCBoLCBzdGQ6Om1vdmUocmdiYSkpOworICAgIH0KKyNlbmRpZgorCiAJ
-+bV9sYXN0X2RyYXdfbiA9IHNfbjsKIAltX2xhc3RfdHJhbnNmZXJfbiA9IHNfdHJhbnNmZXJfbjsK
-+IApkaWZmIC0tZ2l0IGEvcGNzeDIvR1MvUmVuZGVyZXJzL0NvbW1vbi9aSW50ZXJwcmV0ZXJGcmFt
-+ZS5oIGIvcGNzeDIvR1MvUmVuZGVyZXJzL0NvbW1vbi9aSW50ZXJwcmV0ZXJGcmFtZS5oCm5ldyBm
-+aWxlIG1vZGUgMTAwNjQ0CmluZGV4IDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw
-+MDAwMDAuLjBmYmNhZWViNGZiYzkxOTU1MDcxNmZlYTRlNjY5OTQ5ZDdlOWRmOTMKLS0tIC9kZXYv
-+bnVsbAorKysgYi9wY3N4Mi9HUy9SZW5kZXJlcnMvQ29tbW9uL1pJbnRlcnByZXRlckZyYW1lLmgK
-+QEAgLTAsMCArMSwzMCBAQAorLy8gU1BEWC1MaWNlbnNlLUlkZW50aWZpZXI6IEdQTC0zLjAtb3It
-+bGF0ZXIKKyNwcmFnbWEgb25jZQorI2luY2x1ZGUgPGNzdGRpbnQ+CisjaW5jbHVkZSA8Y3N0ZGRl
-+Zj4KKyNpbmNsdWRlIDxtdXRleD4KKyNpbmNsdWRlIDx2ZWN0b3I+CisjaW5jbHVkZSA8dXRpbGl0
-+eT4KK25hbWVzcGFjZSBaSW50ZXJwcmV0ZXJGcmFtZSB7Citjb25zdGV4cHIgdW5zaWduZWQgd2lk
-+dGggPSA2NDAsIGhlaWdodCA9IDQ4MDsKK2lubGluZSBzdGQ6Om11dGV4IG11dGV4OworaW5saW5l
-+IHN0ZDo6dmVjdG9yPHVpbnQzMl90PiBsYXRlc3Q7CitpbmxpbmUgdW5zaWduZWQgZnJhbWVfd2lk
-+dGggPSAwLCBmcmFtZV9oZWlnaHQgPSAwOworaW5saW5lIHZvaWQgUHVibGlzaCh1bnNpZ25lZCB3
-+LCB1bnNpZ25lZCBoLCBzdGQ6OnZlY3Rvcjx1aW50MzJfdD4gcmdiYSkgeworICAgIGlmICghdyB8
-+fCAhaCB8fCB3ID4gd2lkdGggfHwgaCA+IGhlaWdodCB8fCByZ2JhLnNpemUoKSAhPSBzdGQ6OnNp
-+emVfdCh3KSpoKSByZXR1cm47CisgICAgLy8gUkdCQTggaXMgMHhBQUJCR0dSUiBvbiBsaXR0bGUt
-+ZW5kaWFuIEFwcGxlIFNpbGljb24uIExpYnJldHJvIFhSR0I4ODg4IGlzIDB4MDBSUkdHQkIuCisg
-+ICAgZm9yIChhdXRvJiBwIDogcmdiYSkgcCA9IChwICYgMHgwMDAwZmYwMHUpIHwgKChwICYgMHhm
-+ZnUpIDw8IDE2KSB8ICgocCA+PiAxNikgJiAweGZmdSk7CisgICAgc3RkOjpsb2NrX2d1YXJkIGxv
-+Y2sobXV0ZXgpOworICAgIGxhdGVzdCA9IHN0ZDo6bW92ZShyZ2JhKTsKKyAgICBmcmFtZV93aWR0
-+aCA9IHc7IGZyYW1lX2hlaWdodCA9IGg7Cit9CitpbmxpbmUgYm9vbCBUYWtlKHVuc2lnbmVkJiB3
-+LCB1bnNpZ25lZCYgaCwgc3RkOjp2ZWN0b3I8dWludDMyX3Q+JiBwaXhlbHMpIHsKKyAgICBzdGQ6
-+OmxvY2tfZ3VhcmQgbG9jayhtdXRleCk7CisgICAgaWYgKGxhdGVzdC5lbXB0eSgpKSByZXR1cm4g
-+ZmFsc2U7CisgICAgdyA9IGZyYW1lX3dpZHRoOyBoID0gZnJhbWVfaGVpZ2h0OworICAgIHBpeGVs
-+cy5zd2FwKGxhdGVzdCk7CisgICAgbGF0ZXN0LmNsZWFyKCk7CisgICAgcmV0dXJuIHRydWU7Cit9
-+CitpbmxpbmUgdm9pZCBSZXNldCgpIHsgc3RkOjpsb2NrX2d1YXJkIGxvY2sobXV0ZXgpOyBsYXRl
-+c3QuY2xlYXIoKTsgZnJhbWVfd2lkdGggPSBmcmFtZV9oZWlnaHQgPSAwOyB9Cit9CmRpZmYgLS1n
-+aXQgYS9wY3N4Mi9HUy9SZW5kZXJlcnMvTWV0YWwvR1NEZXZpY2VNVEwubW0gYi9wY3N4Mi9HUy9S
-+ZW5kZXJlcnMvTWV0YWwvR1NEZXZpY2VNVEwubW0KaW5kZXggYjRmODY3Y2I4OTZhNDBhMjNhZGQ1
-+MjU0YzY4Zjk4ZDAzNDEyZjQ4Yy4uNjk5ZDJjNmU2MWZiN2U2OWVmMTIyODk4YTQ5NjZiN2U5ZDYz
-+OTdjNyAxMDA2NDQKLS0tIGEvcGNzeDIvR1MvUmVuZGVyZXJzL01ldGFsL0dTRGV2aWNlTVRMLm1t
-+CisrKyBiL3Bjc3gyL0dTL1JlbmRlcmVycy9NZXRhbC9HU0RldmljZU1UTC5tbQpAQCAtMTM2MCwx
-+MCArMTM2MCwxMyBAQCBib29sIEdTRGV2aWNlTVRMOjpDcmVhdGUoR1NWU3luY01vZGUgdnN5bmNf
-+bW9kZSwgYm9vbCBhbGxvd19wcmVzZW50X3Rocm90dGxlKQogCQlpZiAoIUFjcXVpcmVXaW5kb3co
-+dHJ1ZSkpCiAJCQlyZXR1cm4gZmFsc2U7CiAKLQkJT25NYWluVGhyZWFkKFt0aGlzXQotCQl7Ci0J
-+CQlBdHRhY2hTdXJmYWNlT25NYWluVGhyZWFkKCk7Ci0JCX0pOworI2lmIGRlZmluZWQoWl9JTlRF
-+UlBSRVRFUl9DT1JFKQorICAgICAgICBpZiAobV93aW5kb3dfaW5mby50eXBlICE9IFdpbmRvd0lu
-+Zm86OlR5cGU6OlN1cmZhY2VsZXNzKQorI2VuZGlmCisgICAgICAgIE9uTWFpblRocmVhZChbdGhp
-+c10KKyAgICAgICAgeworICAgICAgICAgICAgQXR0YWNoU3VyZmFjZU9uTWFpblRocmVhZCgpOwor
-+ICAgICAgICB9KTsKIAogCQkvLyBNZXRhbCBkb2VzIG5vdCBzdXBwb3J0IG1haWxib3guCiAJCW1f
-+dnN5bmNfbW9kZSA9IChtX3ZzeW5jX21vZGUgPT0gR1NWU3luY01vZGU6Ok1haWxib3gpID8gR1NW
-+U3luY01vZGU6OkZJRk8gOiBtX3ZzeW5jX21vZGU7CkBAIC0xMzc2LDcgKzEzNzksNyBAQCBib29s
-+IEdTRGV2aWNlTVRMOjpDcmVhdGUoR1NWU3luY01vZGUgdnN5bmNfbW9kZSwgYm9vbCBhbGxvd19w
-+cmVzZW50X3Rocm90dGxlKQogCQlyZXR1cm4gZmFsc2U7CiAJfQogCi0JTVRMUGl4ZWxGb3JtYXQg
-+bGF5ZXJfcHhfZm10ID0gW21fbGF5ZXIgcGl4ZWxGb3JtYXRdOworCU1UTFBpeGVsRm9ybWF0IGxh
-+eWVyX3B4X2ZtdCA9IG1fbGF5ZXIgPyBbbV9sYXllciBwaXhlbEZvcm1hdF0gOiBNVExQaXhlbEZv
-+cm1hdEJHUkE4VW5vcm07CiAKIAltX2ZlYXR1cmVzLmJyb2tlbl9wb2ludF9zYW1wbGVyID0gZmFs
-+c2U7CiAJbV9mZWF0dXJlcy52c19leHBhbmQgPSAhR1NDb25maWcuRGlzYWJsZVZlcnRleFNoYWRl
-+ckV4cGFuZDsKZGlmZiAtLWdpdCBhL3Bjc3gyL01lbW9yeS5jcHAgYi9wY3N4Mi9NZW1vcnkuY3Bw
-+CmluZGV4IDA2NGFiM2UzNmMzODE0M2U4YzEyMDM5ZjM1YzM4OTc4NWYyMGJhYWQuLmQ3ODk0ZWM4
-+MTI5ZTA0NGQxZjRhODgwZTVmYzRjM2QzM2IyNjM5ODUgMTAwNjQ0Ci0tLSBhL3Bjc3gyL01lbW9y
-+eS5jcHAKKysrIGIvcGNzeDIvTWVtb3J5LmNwcApAQCAtMTQ5LDYgKzE0OSw5IEBAIGJvb2wgU3lz
-+TWVtb3J5OjpBbGxvY2F0ZU1lbW9yeU1hcCgpCiAJLy8gSW4gZm9yY2VkLWludGVycHJldGVyIG1v
-+ZGUgKEpJVCB1bmF2YWlsYWJsZS9leHBpcmVkKSwgc2tpcCBleGVjdXRhYmxlIGNvZGUKIAkvLyBh
-+bGxvY2F0aW9uIGVudGlyZWx5LiBUaGUgaW50ZXJwcmV0ZXIgZG9lcyBub3QgZ2VuZXJhdGUgbmF0
-+aXZlIGNvZGUsIGFuZAogCS8vIGludENwdTo6UmVzZXJ2ZSgpIG5ldmVyIHRvdWNoZXMgc19jb2Rl
-+X21lbW9yeS4KKwkjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisJRGFyd2luTWlzYzo6
-+aVBTWDJfRk9SQ0VfRUVfSU5URVJQID0gMTsKKwkjZW5kaWYKIAlpZiAoIURhcndpbk1pc2M6OmlQ
-+U1gyX0ZPUkNFX0VFX0lOVEVSUCkKIAl7CiAJCXNfY29kZV9tZW1vcnkgPSBzdGF0aWNfY2FzdDx1
-+OCo+KERhcndpbk1pc2M6Ok1tYXBDb2RlRHVhbE1hcChIb3N0TWVtb3J5TWFwOjpDb2RlU2l6ZSkp
-+Owo=
++YS4uZTJlMTU0ZSAxMDA2NDQKLS0tIGEvQ01ha2VMaXN0cy50eHQKKysrIGIvQ01ha2VMaXN0cy50
++eHQKQEAgLTEyLDYgKzEyLDE0IEBAIGVuZGlmKCkKIAogIyBQcm9qZWN0IE5hbWUKIHByb2plY3Qo
++UGNzeDIgQyBDWFgpCitvcHRpb24oWl9JTlRFUlBSRVRFUl9DT1JFICJCdWlsZCBaJ3Mgc3RyaWN0
++bHkgaW50ZXJwcmV0ZXItb25seSBBcHBsZSBtb2JpbGUgY29yZSIgT0ZGKQoraWYoWl9JTlRFUlBS
++RVRFUl9DT1JFKQorICAgIGlmKE5PVCBDTUFLRV9TWVNURU1fTkFNRSBTVFJFUVVBTCAiaU9TIikK
++KyAgICAgICAgbWVzc2FnZShGQVRBTF9FUlJPUiAiWiBpbnRlcnByZXRlciBjb3JlIGN1cnJlbnRs
++eSB0YXJnZXRzIGlQaG9uZU9TIG9ubHkiKQorICAgIGVuZGlmKCkKKyAgICBhZGRfY29tcGlsZV9k
++ZWZpbml0aW9ucyhaX0lOVEVSUFJFVEVSX0NPUkU9MSkKK2VuZGlmKCkKKwogCiAjIFZhcmlhYmxl
++IHRvIGNoZWNrIHRoYXQgcGVvcGxlIHVzZSB0aGUgZ29vZCBmaWxlCiBzZXQoVE9QX0NNQUtFX1dB
++U19TT1VSQ0VEIFRSVUUpCmRpZmYgLS1naXQgYS9jb21tb24vRGFyd2luL0Rhcndpbk1pc2MuY3Bw
++IGIvY29tbW9uL0Rhcndpbi9EYXJ3aW5NaXNjLmNwcAppbmRleCAwODU0YjgwLi4yYzcxZDRhIDEw
++MDY0NAotLS0gYS9jb21tb24vRGFyd2luL0Rhcndpbk1pc2MuY3BwCisrKyBiL2NvbW1vbi9EYXJ3
++aW4vRGFyd2luTWlzYy5jcHAKQEAgLTU4Myw3ICs1ODMsMTEgQEAgbmFtZXNwYWNlCiAKIGludCBE
++YXJ3aW5NaXNjOjppUFNYMl9DUkFTSF9ESUFHID0gMDsKIGludCBEYXJ3aW5NaXNjOjppUFNYMl9S
++RUNfRElBRyA9IDA7CisjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCitpbnQgRGFyd2lu
++TWlzYzo6aVBTWDJfRk9SQ0VfRUVfSU5URVJQID0gMTsKKyNlbHNlCiBpbnQgRGFyd2luTWlzYzo6
++aVBTWDJfRk9SQ0VfRUVfSU5URVJQID0gMDsKKyNlbmRpZgogaW50IERhcndpbk1pc2M6OmlQU1gy
++X0ZPUkNFX0pJVF9WRVJJRlkgPSAwOwogaW50IERhcndpbk1pc2M6OmlQU1gyX0NBTExfVEdUX1g5
++ID0gMDsKIGludCBEYXJ3aW5NaXNjOjppUFNYMl9DUkFTSF9QQUNLID0gMDsKQEAgLTgwOCw2ICs4
++MTIsOSBAQCB2b2lkIERhcndpbk1pc2M6OlRyeUphaWxicmVha0pJVENoZWNraW4oKQogCiBib29s
++IERhcndpbk1pc2M6OklzSklUQXZhaWxhYmxlKCkKIHsKKyNpZiBkZWZpbmVkKFpfSU5URVJQUkVU
++RVJfQ09SRSkKKwlyZXR1cm4gZmFsc2U7CisjZW5kaWYKICNpZiBUQVJHRVRfT1NfU0lNVUxBVE9S
++CiAJcmV0dXJuIHRydWU7CiAjZWxpZiBUQVJHRVRfT1NfSVBIT05FCkBAIC0xMDM4LDYgKzEwNDUs
++OSBAQCBzdGF0aWMgdm9pZCBKSVQyNkRldGFjaCh2b2lkKQogCiB2b2lkKiBEYXJ3aW5NaXNjOjpN
++bWFwQ29kZUR1YWxNYXAoc2l6ZV90IHNpemUpCiB7CisjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVS
++X0NPUkUpCisJcmV0dXJuIG51bGxwdHI7CisjZW5kaWYKICNpZiAhVEFSR0VUX09TX0lQSE9ORSB8
++fCBUQVJHRVRfT1NfU0lNVUxBVE9SCiAJLy8gW2ppdC10cmFuc3BsYW50XSBDSS1vbmx5IHRlc3Qg
++aG9vazogQVJNU1gyX0ZPUkNFX0RVQUxfTUFQPTEgb24gbWFjT1MKIAkvLyBidWlsZHMgdGhlIGlP
++Uy1zdHlsZSB2bV9yZW1hcCBSVyBhbGlhcyAoZ19jb2RlX3J3X29mZnNldCAhPSAwKSBpbnN0ZWFk
++CmRpZmYgLS1naXQgYS9wY3N4Mi1saWJyZXRyby9NYWluLmNwcCBiL3Bjc3gyLWxpYnJldHJvL01h
++aW4uY3BwCmluZGV4IDU4MTExZGQuLjc2MDI2Y2UgMTAwNjQ0Ci0tLSBhL3Bjc3gyLWxpYnJldHJv
++L01haW4uY3BwCisrKyBiL3Bjc3gyLWxpYnJldHJvL01haW4uY3BwCkBAIC02OSw2ICs2OSwxMiBA
++QAogI2luY2x1ZGUgInBjc3gyL0FjaGlldmVtZW50cy5oIgogI2luY2x1ZGUgInBjc3gyL0NEVkQv
++Q0RWRGNvbW1vbi5oIgogI2luY2x1ZGUgInBjc3gyL0dTLmgiCisjaWYgZGVmaW5lZChaX0lOVEVS
++UFJFVEVSX0NPUkUpCisjaWYgZGVmaW5lZChFTkFCTEVfVlVMS0FOKSB8fCBkZWZpbmVkKEVOQUJM
++RV9PUEVOR0wpCisjZXJyb3IgWiBpbnRlcnByZXRlciBjb3JlIG11c3QgdXNlIGl0cyBoZWFkbGVz
++cyBNZXRhbCBwYXRoCisjZW5kaWYKKyNpbmNsdWRlICJwY3N4Mi9HUy9SZW5kZXJlcnMvQ29tbW9u
++L1pJbnRlcnByZXRlckZyYW1lLmgiCisjZW5kaWYKICNpZmRlZiBFTkFCTEVfVlVMS0FOCiAjaW5j
++bHVkZSAicGNzeDIvR1MvUmVuZGVyZXJzL1Z1bGthbi9HU0RldmljZVZLLmgiCiAjaW5jbHVkZSAi
++cGNzeDIvR1MvUmVuZGVyZXJzL1Z1bGthbi9WS0xpYnJldHJvLmgiCkBAIC0xNzgyLDYgKzE3ODgs
++MTAgQEAgc3RhdGljIHZvaWQgT25Db250ZXh0RGVzdHJveSh2b2lkKQogLy8gbGlicmV0cm8gQVBJ
++CiAvLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8vLy8v
++Ly8vLy8vLy8vLy8vLy8vLy8vLwogCisjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCitl
++eHRlcm4gIkMiIF9fYXR0cmlidXRlX18oKHZpc2liaWxpdHkoImRlZmF1bHQiKSkpIHVuc2lnbmVk
++IHpfYXJtc3gyX2ludGVycHJldGVyX2FiaSh2b2lkKSB7IHJldHVybiAxOyB9CisjZW5kaWYKKwog
++UkVUUk9fQVBJIHVuc2lnbmVkIHJldHJvX2FwaV92ZXJzaW9uKHZvaWQpCiB7CiAJcmV0dXJuIFJF
++VFJPX0FQSV9WRVJTSU9OOwpAQCAtMTk4OSw2ICsxOTk5LDEwIEBAIFJFVFJPX0FQSSB2b2lkIHJl
++dHJvX2dldF9zeXN0ZW1fYXZfaW5mbyhzdHJ1Y3QgcmV0cm9fc3lzdGVtX2F2X2luZm8qIGluZm8p
++CiAJaW5mby0+Z2VvbWV0cnkuYmFzZV9oZWlnaHQgPSBMaWJyZXRyb0NvcmU6OmtGcmFtZUhlaWdo
++dDsKIAlpbmZvLT5nZW9tZXRyeS5tYXhfd2lkdGggPSBMaWJyZXRyb0NvcmU6OmtGcmFtZVdpZHRo
++OwogCWluZm8tPmdlb21ldHJ5Lm1heF9oZWlnaHQgPSBMaWJyZXRyb0NvcmU6OmtGcmFtZUhlaWdo
++dDsKKyNpZiBkZWZpbmVkKFpfSU5URVJQUkVURVJfQ09SRSkKKyAgICBpbmZvLT5nZW9tZXRyeS5i
++YXNlX3dpZHRoID0gaW5mby0+Z2VvbWV0cnkubWF4X3dpZHRoID0gWkludGVycHJldGVyRnJhbWU6
++OndpZHRoOworICAgIGluZm8tPmdlb21ldHJ5LmJhc2VfaGVpZ2h0ID0gaW5mby0+Z2VvbWV0cnku
++bWF4X2hlaWdodCA9IFpJbnRlcnByZXRlckZyYW1lOjpoZWlnaHQ7CisjZW5kaWYKICNpZmRlZiBF
++TkFCTEVfVlVMS0FOCiAJaW5mby0+Z2VvbWV0cnkubWF4X3dpZHRoID0gVktMaWJyZXRybzo6a01h
++eENhbnZhc1dpZHRoOwogCWluZm8tPmdlb21ldHJ5Lm1heF9oZWlnaHQgPSBWS0xpYnJldHJvOjpr
++TWF4Q2FudmFzSGVpZ2h0OwpAQCAtMjAxMCw2ICsyMDI0LDkgQEAgUkVUUk9fQVBJIHZvaWQgcmV0
++cm9fcmVzZXQodm9pZCkKIAogUkVUUk9fQVBJIGJvb2wgcmV0cm9fbG9hZF9nYW1lKGNvbnN0IHN0
++cnVjdCByZXRyb19nYW1lX2luZm8qIGdhbWUpCiB7CisjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVS
++X0NPUkUpCisgICAgWkludGVycHJldGVyRnJhbWU6OlJlc2V0KCk7CisjZW5kaWYKIAkvLyBUaGUg
++ZnJvbnRlbmQgYXNrcyBmb3IgdGhlIHJhdGUgYWdhaW4gd2l0aCBlYWNoIGdhbWUuCiAJc19mcm9u
++dGVuZF9mcHMgPSBzX2Fubm91bmNlZF9mcHMgPSBrSW5pdGlhbEZyYW1lUmF0ZTsKIApAQCAtMjI4
++NSw4ICsyMzAyLDEwIEBAIFJFVFJPX0FQSSBib29sIHJldHJvX2xvYWRfZ2FtZShjb25zdCBzdHJ1
++Y3QgcmV0cm9fZ2FtZV9pbmZvKiBnYW1lKQogCX0KIAllbHNlCiAJewotCQlsb2dfY2IoUkVUUk9f
++TE9HX0VSUk9SLAotCQkJIk5vIGhhcmR3YXJlIGNvbnRleHQgdGhpcyBjb3JlIGNhbiB1c2U7IGZh
++bGxpbmcgYmFjayB0byBOdWxsIEdTLiBOb3RoaW5nIHdpbGwgYmUgZHJhd24uXG4iKTsKKyNpZiAh
++ZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisgICAgICAgIGxvZ19jYihSRVRST19MT0dfRVJS
++T1IsCisgICAgICAgICAgICAiTm8gaGFyZHdhcmUgY29udGV4dCB0aGlzIGNvcmUgY2FuIHVzZTsg
++ZmFsbGluZyBiYWNrIHRvIE51bGwgR1MuIE5vdGhpbmcgd2lsbCBiZSBkcmF3bi5cbiIpOworI2Vu
++ZGlmCiAJfQogCiAJaWYgKCFzb2Z0d2FyZSAmJiBncmFudGVkICE9IHN0YXRpY19jYXN0PEdTUmVu
++ZGVyZXJUeXBlPihyZW5kZXJlcl9zZXR0aW5nKSkKQEAgLTIzMDgsNiArMjMyNywxNCBAQCBSRVRS
++T19BUEkgYm9vbCByZXRyb19sb2FkX2dhbWUoY29uc3Qgc3RydWN0IHJldHJvX2dhbWVfaW5mbyog
++Z2FtZSkKIAkJVk1NYW5hZ2VyOjpJbnRlcm5hbDo6TG9hZFN0YXJ0dXBTZXR0aW5ncygpOwogCX0K
++IAorI2lmIGRlZmluZWQoWl9JTlRFUlBSRVRFUl9DT1JFKQorICAgIHsKKyAgICAgICAgYXV0byBs
++b2NrID0gSG9zdDo6R2V0U2V0dGluZ3NMb2NrKCk7CisgICAgICAgIHNfYmFzZV9zZXR0aW5ncy0+
++U2V0SW50VmFsdWUoIkVtdUNvcmUvR1MiLCAiUmVuZGVyZXIiLCBzdGF0aWNfY2FzdDxpbnQ+KEdT
++UmVuZGVyZXJUeXBlOjpNZXRhbCkpOworICAgICAgICBzX2Jhc2Vfc2V0dGluZ3MtPlNldEZsb2F0
++VmFsdWUoIkVtdUNvcmUvR1MiLCAidXBzY2FsZV9tdWx0aXBsaWVyIiwgMS4wZik7CisgICAgICAg
++IFZNTWFuYWdlcjo6SW50ZXJuYWw6OkxvYWRTdGFydHVwU2V0dGluZ3MoKTsKKyAgICB9CisjZW5k
++aWYKIAlTeXNNZW1vcnk6OlJlc2VydmVNZW1vcnkoKTsKIAogCUxpYnJldHJvQ29yZTo6c19jcHVf
++dGhyZWFkID0gc3RkOjp0aHJlYWQoW3BhcmFtcyA9IHN0ZDo6bW92ZShwYXJhbXMpXSgpIG11dGFi
++bGUgewpAQCAtMjMxOSw2ICsyMzQ2LDE1IEBAIFJFVFJPX0FQSSBib29sIHJldHJvX2xvYWRfZ2Ft
++ZShjb25zdCBzdHJ1Y3QgcmV0cm9fZ2FtZV9pbmZvKiBnYW1lKQogCXdoaWxlICghTGlicmV0cm9D
++b3JlOjpzX2NwdV90aHJlYWRfaW5pdGlhbGl6ZWQubG9hZChzdGQ6Om1lbW9yeV9vcmRlcl9hY3F1
++aXJlKSkKIAkJc3RkOjp0aGlzX3RocmVhZDo6c2xlZXBfZm9yKHN0ZDo6Y2hyb25vOjptaWxsaXNl
++Y29uZHMoMSkpOwogCisjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisgICAgaWYgKCFM
++aWJyZXRyb0NvcmU6OnNfdm1fdGhyZWFkX3J1bm5pbmcubG9hZChzdGQ6Om1lbW9yeV9vcmRlcl9h
++Y3F1aXJlKSkKKyAgICB7CisgICAgICAgIGlmIChMaWJyZXRyb0NvcmU6OnNfY3B1X3RocmVhZC5q
++b2luYWJsZSgpKSBMaWJyZXRyb0NvcmU6OnNfY3B1X3RocmVhZC5qb2luKCk7CisgICAgICAgIExp
++YnJldHJvQ29yZTo6c19jcHVfdGhyZWFkX2luaXRpYWxpemVkLnN0b3JlKGZhbHNlLCBzdGQ6Om1l
++bW9yeV9vcmRlcl9yZWxlYXNlKTsKKyAgICAgICAgbG9nX2NiKFJFVFJPX0xPR19FUlJPUiwgIlog
++aW50ZXJwcmV0ZXIgQ1BVIGluaXRpYWxpemF0aW9uIGZhaWxlZC5cbiIpOworICAgICAgICByZXR1
++cm4gZmFsc2U7CisgICAgfQorI2VuZGlmCiAJcmV0dXJuIHRydWU7CiB9CiAKQEAgLTIzNjQsNiAr
++MjQwMCw5IEBAIFJFVFJPX0FQSSB2b2lkIHJldHJvX3VubG9hZF9nYW1lKHZvaWQpCiAjZW5kaWYK
++IAlMaWJyZXRyb0NvcmU6OnNfY29udGV4dF9yZWFkeS5zdG9yZShmYWxzZSwgc3RkOjptZW1vcnlf
++b3JkZXJfcmVsZWFzZSk7CiAJTGlicmV0cm9Db3JlOjpzX2NwdV90aHJlYWRfaW5pdGlhbGl6ZWQu
++c3RvcmUoZmFsc2UsIHN0ZDo6bWVtb3J5X29yZGVyX3JlbGVhc2UpOworI2lmIGRlZmluZWQoWl9J
++TlRFUlBSRVRFUl9DT1JFKQorICAgIFpJbnRlcnByZXRlckZyYW1lOjpSZXNldCgpOworI2VuZGlm
++CiB9CiAKIFJFVFJPX0FQSSB2b2lkIHJldHJvX3J1bih2b2lkKQpAQCAtMjU1MCw5ICsyNTg5LDE5
++IEBAIFJFVFJPX0FQSSB2b2lkIHJldHJvX3J1bih2b2lkKQogCX0KIAllbHNlCiAJewotCQkvLyBO
++dWxsLUdTIGZhbGxiYWNrOiBwbGFjZWhvbGRlciBzb2Z0d2FyZSBmcmFtZS4KLQkJdmlkZW9fY2Io
++TGlicmV0cm9Db3JlOjpzX2ZyYW1lX2J1ZmZlci5kYXRhKCksIExpYnJldHJvQ29yZTo6a0ZyYW1l
++V2lkdGgsCi0JCQlMaWJyZXRyb0NvcmU6OmtGcmFtZUhlaWdodCwgTGlicmV0cm9Db3JlOjprRnJh
++bWVXaWR0aCAqIHNpemVvZih1MzIpKTsKKyNpZiBkZWZpbmVkKFpfSU5URVJQUkVURVJfQ09SRSkK
++KyAgICAgICAgdW5zaWduZWQgdyA9IFpJbnRlcnByZXRlckZyYW1lOjp3aWR0aCwgaCA9IFpJbnRl
++cnByZXRlckZyYW1lOjpoZWlnaHQ7CisgICAgICAgIHN0YXRpYyB0aHJlYWRfbG9jYWwgc3RkOjp2
++ZWN0b3I8dTMyPiBwaXhlbHM7CisgICAgICAgIGlmIChaSW50ZXJwcmV0ZXJGcmFtZTo6VGFrZSh3
++LCBoLCBwaXhlbHMpKSB7CisgICAgICAgICAgICB2aWRlb19jYihwaXhlbHMuZGF0YSgpLCB3LCBo
++LCB3ICogc2l6ZW9mKHUzMikpOworICAgICAgICB9IGVsc2UgeworICAgICAgICAgICAgdmlkZW9f
++Y2IobnVsbHB0ciwgdywgaCwgMCk7CisgICAgICAgIH0KKyNlbHNlCisgICAgICAgIC8vIE51bGwt
++R1MgZmFsbGJhY2s6IHBsYWNlaG9sZGVyIHNvZnR3YXJlIGZyYW1lLgorICAgICAgICB2aWRlb19j
++YihMaWJyZXRyb0NvcmU6OnNfZnJhbWVfYnVmZmVyLmRhdGEoKSwgTGlicmV0cm9Db3JlOjprRnJh
++bWVXaWR0aCwKKyAgICAgICAgICAgICAgICAgTGlicmV0cm9Db3JlOjprRnJhbWVIZWlnaHQsIExp
++YnJldHJvQ29yZTo6a0ZyYW1lV2lkdGggKiBzaXplb2YodTMyKSk7CisjZW5kaWYKIAl9CiAKIAkv
++LyBQQUwvTlRTQzogcmV0cm9fZ2V0X3N5c3RlbV9hdl9pbmZvIHJ1bnMgYmVmb3JlIHRoZSBWTSBi
++b290cywgc28gdGhlCmRpZmYgLS1naXQgYS9wY3N4Mi9HUy9SZW5kZXJlcnMvQ29tbW9uL0dTUmVu
++ZGVyZXIuY3BwIGIvcGNzeDIvR1MvUmVuZGVyZXJzL0NvbW1vbi9HU1JlbmRlcmVyLmNwcAppbmRl
++eCBmNDIyNjViLi42MzRiMDc0IDEwMDY0NAotLS0gYS9wY3N4Mi9HUy9SZW5kZXJlcnMvQ29tbW9u
++L0dTUmVuZGVyZXIuY3BwCisrKyBiL3Bjc3gyL0dTL1JlbmRlcmVycy9Db21tb24vR1NSZW5kZXJl
++ci5jcHAKQEAgLTQsNiArNCw5IEBACiAjaW5jbHVkZSAiSW1HdWkvRnVsbHNjcmVlblVJLmgiCiAj
++aW5jbHVkZSAiSW1HdWkvSW1HdWlNYW5hZ2VyLmgiCiAjaW5jbHVkZSAiR1MvUmVuZGVyZXJzL0Nv
++bW1vbi9HU1JlbmRlcmVyLmgiCisjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisjaW5j
++bHVkZSAiR1MvUmVuZGVyZXJzL0NvbW1vbi9aSW50ZXJwcmV0ZXJGcmFtZS5oIgorI2VuZGlmCiAj
++aW5jbHVkZSAiR1MvUmVuZGVyZXJzL0NvbW1vbi9HU0ZpZWxkU2hpZnRQb2xpY3kuaCIKICNpbmNs
++dWRlICJHUy9SZW5kZXJlcnMvQ29tbW9uL0dTSW50ZXJsYWNlTW9kZVBvbGljeS5oIgogI2luY2x1
++ZGUgIkdTL1JlbmRlcmVycy9Db21tb24vR1NQcmVzZW50YXRpb25Qb2xpY3kuaCIKQEAgLTE0NDIs
++NiArMTQ0NSwxOSBAQCB2b2lkIEdTUmVuZGVyZXI6OlZTeW5jKHUzMiBmaWVsZCwgYm9vbCByZWdp
++c3RlcnNfd3JpdHRlbiwgYm9vbCBpZGxlX2ZyYW1lKQogCWlmIChtX3Nob3dfYXRfdnN5bmMpCiAJ
++CVNob3dGaWVsZCgqbV9zaG93X2F0X3ZzeW5jKTsKIAorI2lmIGRlZmluZWQoWl9JTlRFUlBSRVRF
++Ul9DT1JFKQorICAgIGlmIChnX2dzX2RldmljZSAmJiBnX2dzX2RldmljZS0+R2V0UmVuZGVyQVBJ
++KCkgPT0gUmVuZGVyQVBJOjpNZXRhbCAmJgorICAgICAgICBnX2dzX2RldmljZS0+R2V0V2luZG93
++SW5mbygpLnR5cGUgPT0gV2luZG93SW5mbzo6VHlwZTo6U3VyZmFjZWxlc3MgJiYKKyAgICAgICAg
++Z19nc19kZXZpY2UtPkdldEN1cnJlbnQoKSkKKyAgICB7CisgICAgICAgIHUzMiB3ID0gMCwgaCA9
++IDA7CisgICAgICAgIHN0YXRpYyB0aHJlYWRfbG9jYWwgc3RkOjp2ZWN0b3I8dTMyPiByZ2JhOwor
++ICAgICAgICBpZiAoU2F2ZVNuYXBzaG90VG9NZW1vcnkoWkludGVycHJldGVyRnJhbWU6OndpZHRo
++LCBaSW50ZXJwcmV0ZXJGcmFtZTo6aGVpZ2h0LAorICAgICAgICAgICAgICAgICAgICAgICAgICAg
++ICAgICAgdHJ1ZSwgZmFsc2UsICZ3LCAmaCwgJnJnYmEpKQorICAgICAgICAgICAgWkludGVycHJl
++dGVyRnJhbWU6OlB1Ymxpc2godywgaCwgcmdiYSk7CisgICAgfQorI2VuZGlmCisKIAltX2xhc3Rf
++ZHJhd19uID0gc19uOwogCW1fbGFzdF90cmFuc2Zlcl9uID0gc190cmFuc2Zlcl9uOwogCmRpZmYg
++LS1naXQgYS9wY3N4Mi9HUy9SZW5kZXJlcnMvQ29tbW9uL1pJbnRlcnByZXRlckZyYW1lLmggYi9w
++Y3N4Mi9HUy9SZW5kZXJlcnMvQ29tbW9uL1pJbnRlcnByZXRlckZyYW1lLmgKbmV3IGZpbGUgbW9k
++ZSAxMDA2NDQKaW5kZXggMDAwMDAwMC4uYTQ0MTI2YgotLS0gL2Rldi9udWxsCisrKyBiL3Bjc3gy
++L0dTL1JlbmRlcmVycy9Db21tb24vWkludGVycHJldGVyRnJhbWUuaApAQCAtMCwwICsxLDMwIEBA
++CisvLyBTUERYLUxpY2Vuc2UtSWRlbnRpZmllcjogR1BMLTMuMC1vci1sYXRlcgorI3ByYWdtYSBv
++bmNlCisjaW5jbHVkZSA8Y3N0ZGludD4KKyNpbmNsdWRlIDxjc3RkZGVmPgorI2luY2x1ZGUgPG11
++dGV4PgorI2luY2x1ZGUgPHZlY3Rvcj4KKyNpbmNsdWRlIDx1dGlsaXR5PgorbmFtZXNwYWNlIFpJ
++bnRlcnByZXRlckZyYW1lIHsKK2NvbnN0ZXhwciB1bnNpZ25lZCB3aWR0aCA9IDY0MCwgaGVpZ2h0
++ID0gNDgwOworaW5saW5lIHN0ZDo6bXV0ZXggbXV0ZXg7CitpbmxpbmUgc3RkOjp2ZWN0b3I8dWlu
++dDMyX3Q+IGxhdGVzdDsKK2lubGluZSB1bnNpZ25lZCBmcmFtZV93aWR0aCA9IDAsIGZyYW1lX2hl
++aWdodCA9IDA7CitpbmxpbmUgdm9pZCBQdWJsaXNoKHVuc2lnbmVkIHcsIHVuc2lnbmVkIGgsIHN0
++ZDo6dmVjdG9yPHVpbnQzMl90PiYgcmdiYSkgeworICAgIGlmICghdyB8fCAhaCB8fCB3ID4gd2lk
++dGggfHwgaCA+IGhlaWdodCB8fCByZ2JhLnNpemUoKSAhPSBzdGQ6OnNpemVfdCh3KSpoKSByZXR1
++cm47CisgICAgLy8gUkdCQTggaXMgMHhBQUJCR0dSUiBvbiBsaXR0bGUtZW5kaWFuIEFwcGxlIFNp
++bGljb24uIExpYnJldHJvIFhSR0I4ODg4IGlzIDB4MDBSUkdHQkIuCisgICAgZm9yIChhdXRvJiBw
++IDogcmdiYSkgcCA9IChwICYgMHgwMDAwZmYwMHUpIHwgKChwICYgMHhmZnUpIDw8IDE2KSB8ICgo
++cCA+PiAxNikgJiAweGZmdSk7CisgICAgc3RkOjpsb2NrX2d1YXJkIGxvY2sobXV0ZXgpOworICAg
++IGxhdGVzdC5zd2FwKHJnYmEpOworICAgIGZyYW1lX3dpZHRoID0gdzsgZnJhbWVfaGVpZ2h0ID0g
++aDsKK30KK2lubGluZSBib29sIFRha2UodW5zaWduZWQmIHcsIHVuc2lnbmVkJiBoLCBzdGQ6OnZl
++Y3Rvcjx1aW50MzJfdD4mIHBpeGVscykgeworICAgIHN0ZDo6bG9ja19ndWFyZCBsb2NrKG11dGV4
++KTsKKyAgICBpZiAobGF0ZXN0LmVtcHR5KCkpIHJldHVybiBmYWxzZTsKKyAgICB3ID0gZnJhbWVf
++d2lkdGg7IGggPSBmcmFtZV9oZWlnaHQ7CisgICAgcGl4ZWxzLnN3YXAobGF0ZXN0KTsKKyAgICBs
++YXRlc3QuY2xlYXIoKTsKKyAgICByZXR1cm4gdHJ1ZTsKK30KK2lubGluZSB2b2lkIFJlc2V0KCkg
++eyBzdGQ6OmxvY2tfZ3VhcmQgbG9jayhtdXRleCk7IGxhdGVzdC5jbGVhcigpOyBmcmFtZV93aWR0
++aCA9IGZyYW1lX2hlaWdodCA9IDA7IH0KK30KZGlmZiAtLWdpdCBhL3Bjc3gyL0dTL1JlbmRlcmVy
++cy9NZXRhbC9HU0RldmljZU1UTC5tbSBiL3Bjc3gyL0dTL1JlbmRlcmVycy9NZXRhbC9HU0Rldmlj
++ZU1UTC5tbQppbmRleCBiNGY4NjdjLi42OTlkMmM2IDEwMDY0NAotLS0gYS9wY3N4Mi9HUy9SZW5k
++ZXJlcnMvTWV0YWwvR1NEZXZpY2VNVEwubW0KKysrIGIvcGNzeDIvR1MvUmVuZGVyZXJzL01ldGFs
++L0dTRGV2aWNlTVRMLm1tCkBAIC0xMzYwLDEwICsxMzYwLDEzIEBAIGJvb2wgR1NEZXZpY2VNVEw6
++OkNyZWF0ZShHU1ZTeW5jTW9kZSB2c3luY19tb2RlLCBib29sIGFsbG93X3ByZXNlbnRfdGhyb3R0
++bGUpCiAJCWlmICghQWNxdWlyZVdpbmRvdyh0cnVlKSkKIAkJCXJldHVybiBmYWxzZTsKIAotCQlP
++bk1haW5UaHJlYWQoW3RoaXNdCi0JCXsKLQkJCUF0dGFjaFN1cmZhY2VPbk1haW5UaHJlYWQoKTsK
++LQkJfSk7CisjaWYgZGVmaW5lZChaX0lOVEVSUFJFVEVSX0NPUkUpCisgICAgICAgIGlmIChtX3dp
++bmRvd19pbmZvLnR5cGUgIT0gV2luZG93SW5mbzo6VHlwZTo6U3VyZmFjZWxlc3MpCisjZW5kaWYK
++KyAgICAgICAgT25NYWluVGhyZWFkKFt0aGlzXQorICAgICAgICB7CisgICAgICAgICAgICBBdHRh
++Y2hTdXJmYWNlT25NYWluVGhyZWFkKCk7CisgICAgICAgIH0pOwogCiAJCS8vIE1ldGFsIGRvZXMg
++bm90IHN1cHBvcnQgbWFpbGJveC4KIAkJbV92c3luY19tb2RlID0gKG1fdnN5bmNfbW9kZSA9PSBH
++U1ZTeW5jTW9kZTo6TWFpbGJveCkgPyBHU1ZTeW5jTW9kZTo6RklGTyA6IG1fdnN5bmNfbW9kZTsK
++QEAgLTEzNzYsNyArMTM3OSw3IEBAIGJvb2wgR1NEZXZpY2VNVEw6OkNyZWF0ZShHU1ZTeW5jTW9k
++ZSB2c3luY19tb2RlLCBib29sIGFsbG93X3ByZXNlbnRfdGhyb3R0bGUpCiAJCXJldHVybiBmYWxz
++ZTsKIAl9CiAKLQlNVExQaXhlbEZvcm1hdCBsYXllcl9weF9mbXQgPSBbbV9sYXllciBwaXhlbEZv
++cm1hdF07CisJTVRMUGl4ZWxGb3JtYXQgbGF5ZXJfcHhfZm10ID0gbV9sYXllciA/IFttX2xheWVy
++IHBpeGVsRm9ybWF0XSA6IE1UTFBpeGVsRm9ybWF0QkdSQThVbm9ybTsKIAogCW1fZmVhdHVyZXMu
++YnJva2VuX3BvaW50X3NhbXBsZXIgPSBmYWxzZTsKIAltX2ZlYXR1cmVzLnZzX2V4cGFuZCA9ICFH
++U0NvbmZpZy5EaXNhYmxlVmVydGV4U2hhZGVyRXhwYW5kOwpkaWZmIC0tZ2l0IGEvcGNzeDIvTWVt
++b3J5LmNwcCBiL3Bjc3gyL01lbW9yeS5jcHAKaW5kZXggMDY0YWIzZS4uZDc4OTRlYyAxMDA2NDQK
++LS0tIGEvcGNzeDIvTWVtb3J5LmNwcAorKysgYi9wY3N4Mi9NZW1vcnkuY3BwCkBAIC0xNDksNiAr
++MTQ5LDkgQEAgYm9vbCBTeXNNZW1vcnk6OkFsbG9jYXRlTWVtb3J5TWFwKCkKIAkvLyBJbiBmb3Jj
++ZWQtaW50ZXJwcmV0ZXIgbW9kZSAoSklUIHVuYXZhaWxhYmxlL2V4cGlyZWQpLCBza2lwIGV4ZWN1
++dGFibGUgY29kZQogCS8vIGFsbG9jYXRpb24gZW50aXJlbHkuIFRoZSBpbnRlcnByZXRlciBkb2Vz
++IG5vdCBnZW5lcmF0ZSBuYXRpdmUgY29kZSwgYW5kCiAJLy8gaW50Q3B1OjpSZXNlcnZlKCkgbmV2
++ZXIgdG91Y2hlcyBzX2NvZGVfbWVtb3J5LgorCSNpZiBkZWZpbmVkKFpfSU5URVJQUkVURVJfQ09S
++RSkKKwlEYXJ3aW5NaXNjOjppUFNYMl9GT1JDRV9FRV9JTlRFUlAgPSAxOworCSNlbmRpZgogCWlm
++ICghRGFyd2luTWlzYzo6aVBTWDJfRk9SQ0VfRUVfSU5URVJQKQogCXsKIAkJc19jb2RlX21lbW9y
++eSA9IHN0YXRpY19jYXN0PHU4Kj4oRGFyd2luTWlzYzo6TW1hcENvZGVEdWFsTWFwKEhvc3RNZW1v
++cnlNYXA6OkNvZGVTaXplKSk7Cg==
 diff --git a/Scripts/z-emulator/build_armsx2_interpreter.sh b/Scripts/z-emulator/build_armsx2_interpreter.sh
 new file mode 100644
-index 0000000000000000000000000000000000000000..89a8e4bb35fa6ccead49c3278f4e70aa2e5352fb
+index 0000000..89a8e4b
 --- /dev/null
 +++ b/Scripts/z-emulator/build_armsx2_interpreter.sh
 @@ -0,0 +1,50 @@
@@ -22130,10 +22744,10 @@ index 0000000000000000000000000000000000000000..89a8e4bb35fa6ccead49c3278f4e70aa
 +xcrun install_name_tool -id @rpath/armsx2.libretro.framework/armsx2.libretro "$out/armsx2_libretro.dylib"
 diff --git a/Scripts/z-emulator/build_z_archive.sh b/Scripts/z-emulator/build_z_archive.sh
 new file mode 100644
-index 0000000000000000000000000000000000000000..25e4bcbfc3fcc732efcceb1ac7ba7983bfef854f
+index 0000000..bf09ab7
 --- /dev/null
 +++ b/Scripts/z-emulator/build_z_archive.sh
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,85 @@
 +#!/bin/bash
 +# Build a checksum-independent native archive backend from pinned public source,
 +# no reliance on private iOS system libarchive.
@@ -22151,6 +22765,13 @@ index 0000000000000000000000000000000000000000..25e4bcbfc3fcc732efcceb1ac7ba7983
 +    test "$(git -C "$path" rev-parse HEAD)" = "$rev"
 +}
 +clone https://github.com/libarchive/libarchive.git 68acf70c1fb6e490e45bbd0c29590945c29a069d "$work/archive"
++# RAR5 STORE has a distinct byte counter; ensure CRC verification executes.
++openssl base64 -d -in "$root/Scripts/z-emulator/libarchive-rar5-store-crc.patch.b64" -out "$work/rar5-store-crc.patch"
++if git -C "$work/archive" apply --check "$work/rar5-store-crc.patch"; then
++    git -C "$work/archive" apply "$work/rar5-store-crc.patch"
++else
++    git -C "$work/archive" apply --reverse --check "$work/rar5-store-crc.patch"
++fi
 +clone https://github.com/tukaani-project/xz.git 4b73f2ec19a99ef465282fbce633e8deb33691b3 "$work/xz"
 +clone https://github.com/facebook/zstd.git f8745da6ff1ad1e7bab384bd1f9d742439278e99 "$work/zstd"
 +build_slice() {
@@ -22214,7 +22835,7 @@ index 0000000000000000000000000000000000000000..25e4bcbfc3fcc732efcceb1ac7ba7983
 +fi
 diff --git a/Scripts/z-emulator/generate_controller_skin.py b/Scripts/z-emulator/generate_controller_skin.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..a98c7a92654366394352ae4c8022c893af41138e
+index 0000000..b260979
 --- /dev/null
 +++ b/Scripts/z-emulator/generate_controller_skin.py
 @@ -0,0 +1,154 @@
@@ -22323,7 +22944,7 @@ index 0000000000000000000000000000000000000000..a98c7a92654366394352ae4c8022c893
 +        f=DEST/(self.orientation+".svg")
 +        f.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="{self.w}" height="{self.h}" viewBox="0 0 {self.w} {self.h}">{DEFS}'+''.join(self.parts)+'</svg>')
 +        return {"assets":{"resizable":f.name},"translucent":True,"mappingSize":{"width":self.w,"height":self.h},
-+                "gameScreenFrame":self.screen,"screens":[{"outputFrame":self.screen,"placement":"controller","maintainAspectRatio":True}],
++                "gameScreenFrame":self.screen,"screens":[{"outputFrame":self.screen,"placement":"controller","maintainAspectRatio":False}],
 +                "items":self.items,"extendedEdges":{"top":2,"bottom":2,"left":2,"right":2}}
 +
 +p=Layout(600,1304,frame(12,62,576,432),"portrait")
@@ -22372,12 +22993,40 @@ index 0000000000000000000000000000000000000000..a98c7a92654366394352ae4c8022c893
 +        shade=int(18+38*lit+15*(1-rr)+dots)
 +        pixels[xx,yy]=(shade,shade+2,shade+7,min(255,int((1-rr)*size*1.5)))
 +im.save(DEST/"stick.png",optimize=True)
+diff --git a/Scripts/z-emulator/libarchive-rar5-store-crc.patch.b64 b/Scripts/z-emulator/libarchive-rar5-store-crc.patch.b64
+new file mode 100644
+index 0000000..0abeeb2
+--- /dev/null
++++ b/Scripts/z-emulator/libarchive-rar5-store-crc.patch.b64
+@@ -0,0 +1,22 @@
++ZGlmZiAtLWdpdCBhL2xpYmFyY2hpdmUvYXJjaGl2ZV9yZWFkX3N1cHBvcnRfZm9ybWF0X3JhcjUu
++YyBiL2xpYmFyY2hpdmUvYXJjaGl2ZV9yZWFkX3N1cHBvcnRfZm9ybWF0X3JhcjUuYwppbmRleCBi
++ZGY1MTAwLi44ZmFkYTNmIDEwMDY0NAotLS0gYS9saWJhcmNoaXZlL2FyY2hpdmVfcmVhZF9zdXBw
++b3J0X2Zvcm1hdF9yYXI1LmMKKysrIGIvbGliYXJjaGl2ZS9hcmNoaXZlX3JlYWRfc3VwcG9ydF9m
++b3JtYXRfcmFyNS5jCkBAIC00NTc5LDcgKzQ1NzksOCBAQCBzdGF0aWMgaW50IHJhcjVfcmVhZF9k
++YXRhKHN0cnVjdCBhcmNoaXZlX3JlYWQgKmEsIGNvbnN0IHZvaWQgKipidWZmLAogCQkgKiBzbyB0
++aGF0IGEgc3BhcnNlLWZpbGUgYXdhcmUgY2FsbGVyIGRvZXMgbm90IGhhdmUgdG8KIAkJICogZ3Vl
++c3Mgd2hlcmUgaXQgaXMuICovCiAJCWlmIChvZmZzZXQpCi0JCQkqb2Zmc2V0ID0gcmFyNS0+Y3N0
++YXRlLmxhc3Rfd3JpdGVfcHRyOworCQkJKm9mZnNldCA9IChyYXI1LT5jc3RhdGUubWV0aG9kID09
++IDAgfHwgcmFyNS0+ZmlsZS5zZXJ2aWNlID4gMCkKKwkJCSAgICA/IHJhcjUtPmNzdGF0ZS5sYXN0
++X3Vuc3RvcmVfcHRyIDogcmFyNS0+Y3N0YXRlLmxhc3Rfd3JpdGVfcHRyOwogCQlyZXR1cm4gQVJD
++SElWRV9FT0Y7CiAJfQogCkBAIC00NjA3LDggKzQ2MDgsMTIgQEAgc3RhdGljIGludCByYXI1X3Jl
++YWRfZGF0YShzdHJ1Y3QgYXJjaGl2ZV9yZWFkICphLCBjb25zdCB2b2lkICoqYnVmZiwKIAkJcmV0
++dXJuIHJldDsKIAl9CiAKKwkvKiBTdG9yZWQgZW50cmllcyBhZHZhbmNlIGxhc3RfdW5zdG9yZV9w
++dHIsIG5vdCBsYXN0X3dyaXRlX3B0ci4gKi8KIAlpZihyYXI1LT5maWxlLmJ5dGVzX3JlbWFpbmlu
++ZyA9PSAwICYmCi0JCQlyYXI1LT5jc3RhdGUubGFzdF93cml0ZV9wdHIgPT0gcmFyNS0+ZmlsZS51
++bnBhY2tlZF9zaXplKQorCSAgICAhKHJhcjUtPm1haW4udm9sdW1lICYmIHJhcjUtPmdlbmVyaWMu
++c3BsaXRfYWZ0ZXIpICYmCisJICAgICgocmFyNS0+Y3N0YXRlLm1ldGhvZCA9PSAwIHx8IHJhcjUt
++PmZpbGUuc2VydmljZSA+IDApCisJICAgICAgICA/IHJhcjUtPmNzdGF0ZS5sYXN0X3Vuc3RvcmVf
++cHRyIDogcmFyNS0+Y3N0YXRlLmxhc3Rfd3JpdGVfcHRyKQorCSAgICAgICAgPT0gcmFyNS0+Zmls
++ZS51bnBhY2tlZF9zaXplKQogCXsKIAkJLyogSWYgYWxsIGJ5dGVzIG9mIGN1cnJlbnQgZmlsZSB3
++ZXJlIHByb2Nlc3NlZCwgcnVuCiAJCSAqIGZpbmFsaXphdGlvbi4K
 diff --git a/Scripts/z-emulator/test_archive_paths.py b/Scripts/z-emulator/test_archive_paths.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..65154a845a3b3fa147e717ce22782cb7d3147fed
+index 0000000..bb3d493
 --- /dev/null
 +++ b/Scripts/z-emulator/test_archive_paths.py
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,217 @@
 +"""A synthetic RAR4 fixture exercises the actual pinned Unrar backend, not ROMs."""
 +import pathlib
 +import shutil
@@ -22466,6 +23115,9 @@ index 0000000000000000000000000000000000000000..65154a845a3b3fa147e717ce22782cb7
 +                BASE/"PVArchiving/ArchiveExtractorBackend.swift",
 +            ):
 +                shutil.copyfile(file, src/file.name)
++            # Foundation's Objective-C autoreleasepool does not exist on Linux.
++            # Test-only shim; the iOS production backend retains its real pool.
++            (src/"LinuxAutoreleasepool.swift").write_text("#if os(Linux)\nfunc autoreleasepool<T>(invoking body: () throws -> T) rethrows -> T { try body() }\n#endif\n")
 +            (root/"fixture.rar").write_bytes(rar4([
 +                ("nested\\game.iso", b"nested-disc"), ("game.iso", b"root-disc"),
 +                ("nested\\game.iso", b"nested-disc"),
@@ -22489,11 +23141,33 @@ index 0000000000000000000000000000000000000000..65154a845a3b3fa147e717ce22782cb7
 +            shutil.copyfile(selection, src/selection.name)
 +            shutil.copyfile(selection.with_name("ZPS2BIOSProbe.swift"), src/"ZPS2BIOSProbe.swift")
 +            (root/"conflict.rar").write_bytes(rar4([("same.iso",b"one"),("same.iso",b"two")]))
++            importer_path = ROOT / "PVLibrary/Sources/PVLibrary/Importer/Services/GameImporter/GameImporter.swift"
++            importer_source = importer_path.read_text()
++            start = importer_source.index("    internal func moveBatchExtractedFiles(")
++            end = importer_source.index("\n    /// Extracts an archive", start)
++            (src/"BatchMove.swift").write_text("import Foundation\nfunc ELOG(_ message: String) {}\nstruct BatchMove { let fileManager = FileManager.default\n" + importer_source[start:end] + "\n}\n")
++            file_service = importer_path.with_name("GameImporterFileService.swift").read_text()
++            start = file_service.index("    private func moveFile(_ file: URL, to destinationDirectory: URL)")
++            end = file_service.index("\n    /// Move a `URL`", start)
++            (src/"RetainedMove.swift").write_text("import Foundation\nfunc DLOG(_ message: String) {}\nstruct RetainedMove {\n" + file_service[start:end].replace("private func", "func", 1) + "\n}\n")
 +            (src/"Check.swift").write_text(r"""import Foundation
 +@main struct Check {
 +    static func main() async throws {
 +        let fm = FileManager.default
 +        let base = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
++        let library = base.appendingPathComponent("retained-library", isDirectory: true)
++        if CommandLine.arguments.count > 2 && CommandLine.arguments[2] == "reopen" {
++            precondition(!fm.fileExists(atPath: base.appendingPathComponent("ps2-rar5.rar").path))
++            precondition(!fm.fileExists(atPath: base.appendingPathComponent("staged.rar").path))
++            let files = try fm.contentsOfDirectory(at: library, includingPropertiesForKeys: nil)
++            precondition(files.count == 1)
++            let actual = try Data(contentsOf: files[0], options: .mappedIfSafe)
++            let expected = try Data(contentsOf: base.appendingPathComponent("disc.iso"), options: .mappedIfSafe)
++            precondition(actual == expected)
++            precondition(ZPlayStationDiscProbe.inspect(files[0])?.serial == "TEST-00000")
++            print("Fresh process: imported PS2 disc survived removal of original archive, staged copy and extraction folder")
++            return
++        }
 +        let sandbox = base.appendingPathComponent("extraction", isDirectory: true)
 +        try fm.createDirectory(at: sandbox, withIntermediateDirectories: true)
 +        let alias = base.appendingPathComponent("alias", isDirectory: true)
@@ -22525,7 +23199,10 @@ index 0000000000000000000000000000000000000000..65154a845a3b3fa147e717ce22782cb7
 +        }
 +        let discDestination = base.appendingPathComponent("ps2-rar5-out", isDirectory: true)
 +        var all: [URL] = []
-+        for try await url in RarBackend().extract(at: base.appendingPathComponent("ps2-rar5.rar"), to: discDestination, progress: { _ in }) {
++        let originalArchive = base.appendingPathComponent("ps2-rar5.rar")
++        let stagedArchive = base.appendingPathComponent("staged.rar")
++        try fm.copyItem(at: originalArchive, to: stagedArchive)
++        for try await url in RarBackend().extract(at: stagedArchive, to: discDestination, progress: { _ in }) {
 +            all.append(url)
 +        }
 +        precondition(all.count == 3)
@@ -22541,22 +23218,85 @@ index 0000000000000000000000000000000000000000..65154a845a3b3fa147e717ce22782cb7
 +        precondition(info?.system == .PS2 && info?.serial == "TEST-00000")
 +        // Move the disc first, then read its actual published location — the
 +        // same sequence as the ROM database metadata import.
-+        let published = base.appendingPathComponent("published.iso")
-+        try fm.moveItem(at: iso, to: published)
++        let imports = base.appendingPathComponent("imports", isDirectory: true)
++        try fm.createDirectory(at: imports, withIntermediateDirectories: true)
++        try fm.createDirectory(at: library, withIntermediateDirectories: true)
++        let batch = BatchMove().moveBatchExtractedFiles(selected, to: imports)
++        precondition(batch.allSucceeded && batch.queued.count == 1)
++        let published = batch.queued[0]
 +        precondition(!fm.fileExists(atPath: iso.path))
 +        precondition(ZPlayStationDiscProbe.inspect(published)?.serial == "TEST-00000")
++        // The iOS Realm registration is not present in this Linux harness;
++        // exercise the independent final filesystem move and actual boot probe.
++        let retained = try await RetainedMove().moveFile(published, to: library)
++        precondition(ZPlayStationDiscProbe.inspect(retained)?.serial == "TEST-00000")
++        try fm.removeItem(at: stagedArchive)
++        try fm.removeItem(at: originalArchive)
++        try fm.removeItem(at: discDestination)
++        try fm.removeItem(at: imports)
 +        print("Real RAR streaming regression passed")
 +        print("RAR5 → nested ISO → filtered import → moved file → PS2 boot serial regression passed")
 +    }
 +}
 +""")
 +            subprocess.run(["swift", "run", "--package-path", str(package), "ArchiveCheck", str(root)], check=True, timeout=360)
++            subprocess.run(["swift", "run", "--package-path", str(package), "--skip-build", "ArchiveCheck", str(root), "reopen"], check=True, timeout=60)
 +
 +if __name__ == "__main__":
 +    unittest.main()
+diff --git a/Scripts/z-emulator/test_frame_reuse.py b/Scripts/z-emulator/test_frame_reuse.py
+new file mode 100644
+index 0000000..81c5506
+--- /dev/null
++++ b/Scripts/z-emulator/test_frame_reuse.py
+@@ -0,0 +1,44 @@
++"""Compile and exercise the actual ARMSX2 frame handoff header from its pinned patch.
++Synthetic frames establish correctness of buffer reuse, not emulation FPS.
++"""
++import base64,pathlib,shutil,subprocess,tempfile,unittest
++ROOT=pathlib.Path(__file__).resolve().parents[2]
++class FrameReuseTests(unittest.TestCase):
++    @unittest.skipUnless(shutil.which('c++'),'C++ compiler unavailable')
++    def test_actual_frame_handoff(self):
++        patch=base64.b64decode((ROOT/'Scripts/z-emulator/armsx2-interpreter.patch.b64').read_bytes()).decode()
++        block=patch.split('+++ b/pcsx2/GS/Renderers/Common/ZInterpreterFrame.h\n',1)[1].split('\ndiff --git ',1)[0]
++        header='\n'.join(line[1:] for line in block.splitlines() if line.startswith('+'))+'\n'
++        with tempfile.TemporaryDirectory() as tmp:
++            d=pathlib.Path(tmp);(d/'ZInterpreterFrame.h').write_text(header)
++            (d/'main.cpp').write_text(r'''#include "ZInterpreterFrame.h"
++#include <cassert>
++#include <iostream>
++#include <thread>
++#include <atomic>
++int main() {
++ using namespace ZInterpreterFrame;
++ std::vector<uint32_t> input, output; unsigned w=0,h=0;
++ for (unsigned i=0;i<7000;i++) {
++  unsigned iw=32+(i%5), ih=16+(i%7);
++  input.assign(iw*ih,0xff112233u);
++  Publish(iw,ih,input); assert(Take(w,h,output));
++  assert(w==iw && h==ih && output.size()==iw*ih);
++  for(auto px:output) assert(px==0x00332211u);
++  assert(!Take(w,h,output));
++ }
++ Reset();
++ std::atomic<bool> done{false};
++ std::thread producer([&]{ std::vector<uint32_t> pixels;
++  for(unsigned i=0;i<1000;i++) {pixels.assign(64*32,0xff102030u); Publish(64,32,pixels);}
++  done=true;
++ });
++ unsigned consumed=0;
++ do {if(Take(w,h,output)) {++consumed; assert(w==64&&h==32);for(auto px:output)assert(px==0x00302010u);}} while(!done);
++ producer.join(); if(Take(w,h,output))++consumed;
++ assert(consumed>0); Reset();assert(!Take(w,h,output));
++ std::cout<<"7000 sequential and 1000 concurrent synthetic publications verified\n";
++}''')
++            subprocess.run(['c++','-std=c++17','-O2','-pthread',str(d/'main.cpp'),'-o',str(d/'check')],check=True)
++            subprocess.run([str(d/'check')],check=True,timeout=20)
++if __name__=='__main__':unittest.main()
 diff --git a/Scripts/z-emulator/test_import_probe.py b/Scripts/z-emulator/test_import_probe.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..9021947572335f9a1d2246700d742952ec80011d
+index 0000000..9021947
 --- /dev/null
 +++ b/Scripts/z-emulator/test_import_probe.py
 @@ -0,0 +1,118 @@
@@ -22680,7 +23420,7 @@ index 0000000000000000000000000000000000000000..9021947572335f9a1d2246700d742952
 +    unittest.main()
 diff --git a/Scripts/z-emulator/test_interpreter_source.py b/Scripts/z-emulator/test_interpreter_source.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..09b9ea63bcbf800a56247eb3782be9a9ca83023b
+index 0000000..09b9ea6
 --- /dev/null
 +++ b/Scripts/z-emulator/test_interpreter_source.py
 @@ -0,0 +1,17 @@
@@ -22703,10 +23443,10 @@ index 0000000000000000000000000000000000000000..09b9ea63bcbf800a56247eb3782be9a9
 +if __name__=="__main__": unittest.main()
 diff --git a/Scripts/z-emulator/test_launch_policy.py b/Scripts/z-emulator/test_launch_policy.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d936577e93b0c7544b74ee8c8bf2e3489bf2e6ba
+index 0000000..a522ef6
 --- /dev/null
 +++ b/Scripts/z-emulator/test_launch_policy.py
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,60 @@
 +"""Verify the production one-tap selector and the two launch entry points."""
 +import pathlib, shutil, subprocess, tempfile, unittest
 +ROOT=pathlib.Path(__file__).resolve().parents[2]
@@ -22723,6 +23463,12 @@ index 0000000000000000000000000000000000000000..d936577e93b0c7544b74ee8c8bf2e348
 +        self.assertIn("launchGame(game.freeze(), core: core.freeze())",root)
 +        self.assertIn("skipLegacySaveStatePrompt = true",launch)
 +        self.assertIn("ZAutomaticLaunch.latestLocalSave",launch)
++        guard=launch.index("if ZAutomaticLaunchPolicy.allowsAutomaticStateRestore")
++        auto=launch.index("selectedSaveState = ZAutomaticLaunch.latestLocalSave",guard)
++        bypass=launch.index("skipLegacySaveStatePrompt = true",auto)
++        self.assertLess(guard,auto)
++        self.assertLess(auto,bypass)
++        self.assertIn("if selectedSaveState == nil, let chosenCore",launch)
 +        self.assertIn("DOLJitManager.acquired",resolver)
 +        self.assertIn("manager.recheckHasAcquiredJit()",resolver)
 +    @unittest.skipUnless(shutil.which("swiftc"),"Swift compiler unavailable")
@@ -22736,12 +23482,19 @@ index 0000000000000000000000000000000000000000..d936577e93b0c7544b74ee8c8bf2e348
 +func choose(_ system: String, _ cores: [String], _ jit: Bool, _ bios: Bool, _ prefs: [String] = [], _ saves: [String] = []) -> ZAutomaticLaunchPolicy.Decision {
 +    ZAutomaticLaunchPolicy.choose(system: system, available: cores, preferences: prefs, savedCoreIDs: saves, jitReady: jit, hasPS2BIOS: bios)
 +}
++precondition(!ZAutomaticLaunchPolicy.allowsAutomaticStateRestore(coreID:h))
++precondition(ZAutomaticLaunchPolicy.allowsAutomaticStateRestore(coreID:a))
++precondition(ZAutomaticLaunchPolicy.allowsAutomaticStateRestore(coreID:l))
++precondition(ZAutomaticLaunchPolicy.allowsAutomaticStateRestore(coreID:b))
 +precondition(choose(p,[a,l,h],false,false) == .jitRequired)
 +precondition(ZAutomaticLaunchPolicy.choose(system: p, available: [a,l,h], preferences: [l], savedCoreIDs: [h], jitReady: false, hasPS2BIOS: true, interpreterCoreReady: true) == .launch(a))
 +precondition(ZAutomaticLaunchPolicy.choose(system: p, available: [a,l,h], preferences: [], savedCoreIDs: [], jitReady: false, hasPS2BIOS: false, interpreterCoreReady: true) == .biosRequired)
 +precondition(ZAutomaticLaunchPolicy.choose(system: p, available: [l,h], preferences: [], savedCoreIDs: [], jitReady: false, hasPS2BIOS: true, interpreterCoreReady: true) == .jitRequired)
 +precondition(choose(p,[a,l,h],true,false,[a]) == .launch(h))
 +precondition(choose(p,[a,l,h],true,true) == .launch(a))
++precondition(ZAutomaticLaunchPolicy.choose(system: p, available: [a,l,h], preferences: [], savedCoreIDs: [], jitReady: true, hasPS2BIOS: true, interpreterCoreReady: true) == .launch(l))
++precondition(ZAutomaticLaunchPolicy.choose(system: p, available: [a,l,h], preferences: [a], savedCoreIDs: [], jitReady: true, hasPS2BIOS: true, interpreterCoreReady: true) == .launch(a))
++precondition(ZAutomaticLaunchPolicy.choose(system: p, available: [a,l,h], preferences: [l], savedCoreIDs: [a], jitReady: true, hasPS2BIOS: true, interpreterCoreReady: true) == .launch(a))
 +precondition(choose(p,[a,l,h],true,true,[],[l]) == .launch(l))
 +precondition(choose(p,[a,l],true,false) == .biosRequired)
 +precondition(choose(p,[b],true,true) == .unavailable)
@@ -22754,9 +23507,66 @@ index 0000000000000000000000000000000000000000..d936577e93b0c7544b74ee8c8bf2e348
 +            subprocess.run(["swiftc",str(d/"main.swift"),"-o",str(d/"check")],check=True)
 +            subprocess.run([str(d/"check")],check=True)
 +if __name__=="__main__": unittest.main()
+diff --git a/Scripts/z-emulator/test_native_rar_crc.py b/Scripts/z-emulator/test_native_rar_crc.py
+new file mode 100644
+index 0000000..67e4c35
+--- /dev/null
++++ b/Scripts/z-emulator/test_native_rar_crc.py
+@@ -0,0 +1,51 @@
++"""Exercise the pinned native libarchive with original stored RAR5 fixtures.
++Set Z_ARCHIVE_TEST_LIBRARY to a built, patched libarchive shared object on Linux.
++"""
++import ctypes as C
++import os
++import pathlib
++import tempfile
++import unittest
++from test_archive_paths import rar5
++
++class NativeRarCRCTests(unittest.TestCase):
++    @unittest.skipUnless(os.environ.get('Z_ARCHIVE_TEST_LIBRARY'), 'native Linux libarchive not configured')
++    def test_stored_data_crc(self):
++        lib = C.CDLL(os.environ['Z_ARCHIVE_TEST_LIBRARY'])
++        def bind(name, restype, *args):
++            f = getattr(lib, name); f.restype = restype; f.argtypes = args; return f
++        ptr = C.c_void_p
++        version = bind('archive_version_string', C.c_char_p)
++        self.assertIn(b'3.8.12', version())
++        new = bind('archive_read_new', ptr)
++        free = bind('archive_read_free', C.c_int, ptr)
++        enable = bind('archive_read_support_format_rar5', C.c_int, ptr)
++        open_file = bind('archive_read_open_filename', C.c_int, ptr, C.c_char_p, C.c_size_t)
++        header = bind('archive_read_next_header', C.c_int, ptr, C.POINTER(ptr))
++        read = bind('archive_read_data', C.c_ssize_t, ptr, ptr, C.c_size_t)
++        error = bind('archive_error_string', C.c_char_p, ptr)
++        body = b'Z-original-test-disc-1234' * 30000
++        good = rar5([('nested/disc.iso', body)])
++        bad = bytearray(good); bad[good.index(body)+4000] ^= 1
++        with tempfile.TemporaryDirectory() as folder:
++            for data, corrupted in [(good, False), (bad, True), (good[:-100], True)]:
++                path = pathlib.Path(folder)/'disc.rar'; path.write_bytes(data)
++                reader = new(); self.assertTrue(reader)
++                try:
++                    self.assertEqual(enable(reader), 0)
++                    self.assertEqual(open_file(reader, os.fsencode(path), 1024*1024), 0)
++                    entry = ptr(); self.assertEqual(header(reader, C.byref(entry)), 0)
++                    buf = C.create_string_buffer(1024*1024); out = bytearray()
++                    while True:
++                        n = read(reader, buf, len(buf))
++                        if n <= 0: break
++                        out.extend(buf.raw[:n])
++                    if corrupted:
++                        self.assertLess(n, 0, 'damaged/truncated archive was accepted')
++                        self.assertTrue(error(reader))
++                    else:
++                        self.assertEqual(n, 0, error(reader)); self.assertEqual(out, body)
++                        self.assertEqual(header(reader, C.byref(entry)), 1)
++                finally: free(reader)
++
++if __name__ == '__main__': unittest.main()
 diff --git a/Scripts/z-emulator/test_shelf_motion.py b/Scripts/z-emulator/test_shelf_motion.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..3c72ee92f2732783f9dcf74f1b795cd6602e7848
+index 0000000..3c72ee9
 --- /dev/null
 +++ b/Scripts/z-emulator/test_shelf_motion.py
 @@ -0,0 +1,50 @@
@@ -22812,10 +23622,10 @@ index 0000000000000000000000000000000000000000..3c72ee92f2732783f9dcf74f1b795cd6
 +if __name__=="__main__": unittest.main()
 diff --git a/Scripts/z-emulator/test_verify_ipa.py b/Scripts/z-emulator/test_verify_ipa.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..f555a458fbed11f1ee3d8fd42c987f7dbed8450d
+index 0000000..a0e55bd
 --- /dev/null
 +++ b/Scripts/z-emulator/test_verify_ipa.py
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,111 @@
 +"""Synthetic fixtures test structural validation, not emulator runtime."""
 +import plistlib
 +from tempfile import TemporaryDirectory
@@ -22823,13 +23633,21 @@ index 0000000000000000000000000000000000000000..f555a458fbed11f1ee3d8fd42c987f7d
 +import struct
 +import unittest
 +import zipfile
-+from verify_ipa import PS1, PS2, LIBRETRO_REQUIRED, check_ipa, verify_device_macho
++from verify_ipa import PS1, PS2, LIBRETRO_REQUIRED, check_ipa, verify_device_macho, check_main_signing_layout
 +
-+def make_macho(*, cpu=0x0100000C, platform=2, core=False, exports=LIBRETRO_REQUIRED):
++def make_macho(*, cpu=0x0100000C, platform=2, core=False, exports=LIBRETRO_REQUIRED, sign_room=32, signature=None, dirty=False):
 +    build = struct.pack("<6I", 0x32, 24, platform, 17<<16, 27<<16, 0)
 +    if not core:
-+        header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 2, 1, len(build), 0, 0)
-+        return header + build + bytes(65536)
++        segment_size = 72 + 80
++        sigcmd = struct.pack("<4I", 0x1D, 16, *signature) if signature is not None else b""
++        limit = 32 + len(build) + segment_size + len(sigcmd)
++        payload = limit + sign_room
++        total = payload + 65536
++        segment = struct.pack("<II16sQQQQiiII", 0x19, segment_size, b"__TEXT", 0x100000000, total, 0, total, 5, 5, 1, 0)
++        section = struct.pack("<16s16sQQ8I", b"__text", b"__TEXT", 0x100000000+payload, 65536, payload, 4, 0, 0, 0, 0, 0, 0)
++        header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 2, 2+(signature is not None), len(build)+segment_size+len(sigcmd), 0, 0)
++        padding = (b"x" + bytes(sign_room-1)) if dirty else bytes(sign_room)
++        return header + build + segment + section + sigcmd + padding + bytes(65536)
 +    names = bytearray(b"\0")
 +    table = bytearray()
 +    for symbol in sorted(exports):
@@ -22899,18 +23717,123 @@ index 0000000000000000000000000000000000000000..f555a458fbed11f1ee3d8fd42c987f7d
 +        header = struct.pack(">7I", 0xCAFEBABE, 1, 0x0100000C, 0, offset, len(thin), 12)
 +        verify_device_macho(header + bytes(offset-len(header)) + thin, core=True)
 +
++    def test_main_signing_room(self):
++        check_main_signing_layout(make_macho(sign_room=16))
++        with self.assertRaisesRegex(AssertionError, "lacks 16 bytes"):
++            check_main_signing_layout(make_macho(sign_room=8))
++
++    def test_main_signing_room_must_be_zero(self):
++        with self.assertRaisesRegex(AssertionError, "zero padding"):
++            check_main_signing_layout(make_macho(sign_room=16, dirty=True))
++
++    def test_main_signing_slot(self):
++        check_main_signing_layout(make_macho(sign_room=0, signature=(0, 0)))
++        with self.assertRaisesRegex(AssertionError, "data bounds"):
++            check_main_signing_layout(make_macho(sign_room=0, signature=(90000, 100)))
++
 +    def test_bad_universal_bounds(self):
 +        blob = struct.pack(">7I", 0xCAFEBABE, 1, 0x0100000C, 0, 4096, 99999, 12)+bytes(32)
 +        with self.assertRaises(AssertionError): verify_device_macho(blob, core=True)
 +
 +if __name__=="__main__":
 +    unittest.main()
+diff --git a/Scripts/z-emulator/test_z_persistence.py b/Scripts/z-emulator/test_z_persistence.py
+new file mode 100644
+index 0000000..f8bc424
+--- /dev/null
++++ b/Scripts/z-emulator/test_z_persistence.py
+@@ -0,0 +1,85 @@
++"""Regression of the real per-game preferences and save-state selection logic.
++Realm and the iOS UI are not available on Linux; only the model containers are substituted.
++"""
++import os,pathlib,shutil,subprocess,tempfile,unittest,uuid
++ROOT=pathlib.Path(__file__).resolve().parents[2]
++SETTINGS=ROOT/'PVUI/Sources/PVUIBase/PVEmulatorVC/ZGameAutosaveSettings.swift'
++RETENTION=ROOT/'PVLibrary/Sources/PVLibrary/Database/ZSaveStateCorePolicy.swift'
++LAUNCH=ROOT/'PVUI/Sources/PVUIBase/GameLaunching/ZAutomaticLaunch.swift'
++class PersistenceTests(unittest.TestCase):
++    def test_core_retention_wired_into_database_and_quit(self):
++        database=(ROOT/'PVLibrary/Sources/PVLibrary/Database/Realm Database/RomDatabase+Saves.swift').read_text()
++        controller=(ROOT/'PVUI/Sources/PVUIBase/PVEmulatorVC/PVEmulatorControllerProtocol.swift').read_text()
++        menu=(ROOT/'PVUI/Sources/PVUIBase/PVEmulatorVC/PauseTileMenuViewModel.swift').read_text()
++        self.assertIn('cleanupOldAutoSaves(for: game, coreIdentifier: coreIdentifier, realm: realm)', database)
++        self.assertIn('ZSaveStateCorePolicy.expired(', database)
++        self.assertIn('coreID: isZ ? coreIdentifier : nil', database)
++        self.assertIn('ZSaveStateCorePolicy.matching(', controller)
++        self.assertIn('ZSaveStateCorePolicy.matching(', menu)
++        self.assertIn('var result = emulatorVC.automaticSaveEnabled', menu)
++
++    @unittest.skipUnless(shutil.which('swiftc'),'Swift compiler unavailable')
++    def test_real_preferences_across_processes_and_core_filter(self):
++        with tempfile.TemporaryDirectory() as folder:
++            d=pathlib.Path(folder)
++            launch=LAUNCH.read_text()
++            start=launch.index('    public static func latestLocalSave(')
++            end=launch.index('\n    public static func resolve(',start)
++            selection=launch[start:end]
++            source=SETTINGS.read_text()+RETENTION.read_text()+r'''
++struct PVCore { let identifier: String }
++struct PVFile { let url: URL }
++struct PVSaveState { let date: Date; let core: PVCore?; let file: PVFile? }
++struct StateList {
++    let values: [PVSaveState]
++    func sorted(byKeyPath: String, ascending: Bool) -> [PVSaveState] {
++        precondition(byKeyPath == "date")
++        return values.sorted { ascending ? $0.date < $1.date : $0.date > $1.date }
++    }
++}
++struct PVGame { let md5Hash: String; let saveStates: StateList }
++public enum Selection {
++'''+selection.replace('public static func','static func')+r'''
++}
++let args=CommandLine.arguments
++let mode=args[1], a=args[2], b=args[3], root=URL(fileURLWithPath:args[4],isDirectory:true)
++let fm=FileManager.default
++let existingA=root.appendingPathComponent("gameA-armsx2.state"), existingB=root.appendingPathComponent("gameA-play.state")
++let missing=root.appendingPathComponent("missing-newer.state")
++if mode == "set" {
++    precondition(ZGameAutosaveSettings.isEnabled(for:a)); precondition(ZGameAutosaveSettings.isEnabled(for:b))
++    try Data("core A old save".utf8).write(to:existingA)
++    try Data("core B old save".utf8).write(to:existingB)
++    ZGameAutosaveSettings.setEnabled(false,for:a)
++    ZGameAutosaveSettings.setInterval(300,for:a)
++    UserDefaults.standard.synchronize()
++} else {
++    precondition(!ZGameAutosaveSettings.isEnabled(for:a.lowercased()),"disabled preference must persist across processes")
++    precondition(ZGameAutosaveSettings.isEnabled(for:b),"other game must remain enabled")
++    precondition(ZGameAutosaveSettings.interval(for:a)==300 && ZGameAutosaveSettings.interval(for:b)==600)
++    let arma=PVCore(identifier:"armsx2.libretro.framework"), play=PVCore(identifier:"play.libretro.framework")
++    let states=StateList(values:[PVSaveState(date:Date(timeIntervalSince1970:1),core:arma,file:PVFile(url:existingA)),PVSaveState(date:Date(timeIntervalSince1970:2),core:play,file:PVFile(url:existingB)),PVSaveState(date:Date(timeIntervalSince1970:3),core:arma,file:PVFile(url:missing))])
++    let ga=PVGame(md5Hash:a,saveStates:states), gb=PVGame(md5Hash:b,saveStates:states)
++    precondition(Selection.latestLocalSave(for:ga)==nil,"disabled autosave must not autoload any saved state")
++    precondition(Selection.latestLocalSave(for:gb,coreID:arma.identifier)?.file?.url==existingA)
++    precondition(Selection.latestLocalSave(for:gb,coreID:play.identifier)?.file?.url==existingB)
++    precondition(Selection.latestLocalSave(for:gb,coreID:"pcsx2.libretro.framework")==nil)
++    let aa=try Data(contentsOf:existingA), bb=try Data(contentsOf:existingB)
++    precondition(aa==Data("core A old save".utf8) && bb==Data("core B old save".utf8))
++    let records = (0..<8).map { i in (id: "A-\(i)", core: arma.identifier) } + (0..<4).map { i in (id: "B-\(i)", core: play.identifier) }
++    let expiredA = ZSaveStateCorePolicy.expired(records, coreID: arma.identifier, identifier: { $0.core })
++    precondition(expiredA.map { $0.id } == ["A-5", "A-6", "A-7"])
++    let expiredB = ZSaveStateCorePolicy.expired(records, coreID: play.identifier, identifier: { $0.core })
++    precondition(expiredB.isEmpty, "another core's autosave history must not be pruned")
++    precondition(ZSaveStateCorePolicy.matching(records,coreID: nil,identifier: {$0.core}).count==12)
++    print("Relaunch: isolated game preferences and compatible save-state selection; old files intact; retention per core")
++}
++'''
++            (d/'main.swift').write_text(source)
++            env=dict(os.environ,HOME=str(d),XDG_CONFIG_HOME=str(d/'config'),CFFIXED_USER_HOME=str(d))
++            (d/'config').mkdir()
++            subprocess.run(['swiftc',str(d/'main.swift'),'-o',str(d/'z-persistence')],check=True,env=env)
++            a,b=str(uuid.uuid4()),str(uuid.uuid4())
++            for mode in ('set','reopen'):
++                subprocess.run([str(d/'z-persistence'),mode,a,b,str(d)],check=True,env=env)
++if __name__=='__main__': unittest.main()
 diff --git a/Scripts/z-emulator/validate_source.py b/Scripts/z-emulator/validate_source.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..ac3a249ff6b95b6046d8f88d9054f651ebd858bd
+index 0000000..0780deb
 --- /dev/null
 +++ b/Scripts/z-emulator/validate_source.py
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,139 @@
 +#!/usr/bin/env python3
 +"""Portable structural checks; these do not replace Xcode or device testing."""
 +import json
@@ -22947,8 +23870,9 @@ index 0000000000000000000000000000000000000000..ac3a249ff6b95b6046d8f88d9054f651
 +            rep=variants[trait][orientation]
 +            w,h=(rep["mappingSize"][d] for d in ("width","height"))
 +            assert (h>w)==(orientation=="portrait")
-+            assert rep["screens"][0]["maintainAspectRatio"]
++            assert rep["screens"][0]["maintainAspectRatio"] is False
 +            screen=rep["screens"][0]["outputFrame"]
++            assert screen == rep["gameScreenFrame"]  # same cutout for renderer and fallback
 +            inside(screen,w,h)
 +            root=ET.parse(SKIN/rep["assets"]["resizable"]).getroot()
 +            assert int(root.attrib["width"])==w and int(root.attrib["height"])==h
@@ -23051,10 +23975,10 @@ index 0000000000000000000000000000000000000000..ac3a249ff6b95b6046d8f88d9054f651
 +    print("Source checks passed. Full compilation, JIT, game launch and runtime tests remain device-only.")
 diff --git a/Scripts/z-emulator/verify_ipa.py b/Scripts/z-emulator/verify_ipa.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..2d281b7cd59b35cb9d723ba1c0891bd9bbd656f3
+index 0000000..635fc3f
 --- /dev/null
 +++ b/Scripts/z-emulator/verify_ipa.py
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,248 @@
 +#!/usr/bin/env python3
 +"""Fail the private IPA build if the iPhone executable or any of the six required core frameworks is missing."""
 +import argparse
@@ -23167,6 +24091,61 @@ index 0000000000000000000000000000000000000000..2d281b7cd59b35cb9d723ba1c0891bd9
 +        if not required: break
 +    assert not required, "missing required libretro exports: " + ", ".join(sorted(required))
 +
++def check_main_signing_layout(blob):
++    """Check in-place signing-command room; this cannot validate a certificate or profile.
++
++    Xcode may link an ad-hoc signature or leave header padding for a later signer.
++    Reject a malformed signature command or a main executable that demonstrably
++    has no room for an LC_CODE_SIGNATURE. This addresses the previous Windows IPA
++    error without pretending to sign or install the resulting app.
++    """
++    data = arm64_slice(blob)
++    _, _, _, _, ncmds, commandbytes, _, _ = struct.unpack_from("<8I", data)
++    limit = 32 + commandbytes
++    assert limit <= len(data) and ncmds <= commandbytes // 8, "invalid load commands"
++    first_payload = len(data)
++    found_payload = False
++    signatures = []
++    offset = 32
++    for _ in range(ncmds):
++        assert offset + 8 <= limit, "truncated load command"
++        cmd, size = struct.unpack_from("<II", data, offset)
++        assert size >= 8 and offset + size <= limit, "invalid load command size"
++        if cmd == 0x1D:  # LC_CODE_SIGNATURE / linkedit_data_command
++            assert size == 16, "malformed LC_CODE_SIGNATURE"
++            start, length = struct.unpack_from("<II", data, offset + 8)
++            assert (start == 0 and length == 0) or (start >= limit and length > 0 and start + length <= len(data)), "invalid code-signature data bounds"
++            signatures.append((start, length))
++        elif cmd == 0x19:  # LC_SEGMENT_64
++            assert size >= 72, "malformed LC_SEGMENT_64"
++            fileoff, filesize = struct.unpack_from("<QQ", data, offset + 40)
++            nsects = struct.unpack_from("<I", data, offset + 64)[0]
++            assert 72 + nsects * 80 <= size, "invalid section table"
++            if fileoff and filesize:
++                assert fileoff + filesize <= len(data), "invalid segment bounds"
++                first_payload = min(first_payload, fileoff)
++                found_payload = True
++            for i in range(nsects):
++                section = offset + 72 + i * 80
++                secsize = struct.unpack_from("<Q", data, section + 40)[0]
++                secoff = struct.unpack_from("<I", data, section + 48)[0]
++                sectype = struct.unpack_from("<I", data, section + 64)[0] & 0xFF
++                if secoff and secsize and sectype not in (1, 0xC, 0x12): # non-file-backed zero fill
++                    assert secoff + secsize <= len(data), "invalid section bounds"
++                    first_payload = min(first_payload, secoff)
++                    found_payload = True
++        offset += size
++    assert offset == limit, "load command total mismatch"
++    assert len(signatures) <= 1, "duplicate LC_CODE_SIGNATURE"
++    if signatures:
++        print("Main executable: LC_CODE_SIGNATURE command exists; actual signing remains required.")
++        return
++    assert found_payload, "main executable has no file-backed segment/section"
++    assert first_payload >= limit + 16, "main executable lacks 16 bytes of header space for LC_CODE_SIGNATURE"
++    assert not any(data[limit:limit+16]), "main executable lacks zero padding for LC_CODE_SIGNATURE"
++    print("Main executable: header has room for a signing command; actual signing remains required.")
++
++
 +def check_core_zip(path):
 +    with zipfile.ZipFile(path) as z:
 +        binaries = [name for name in z.namelist() if name.endswith(".dylib")]
@@ -23186,7 +24165,9 @@ index 0000000000000000000000000000000000000000..2d281b7cd59b35cb9d723ba1c0891bd9
 +    info = plistlib.loads((path/"Info.plist").read_bytes())
 +    exe = path/check_info(info)
 +    assert exe.stat().st_size >= 65536, "main executable is unexpectedly small"
-+    verify_device_macho(exe.read_bytes())
++    data = exe.read_bytes()
++    verify_device_macho(data)
++    check_main_signing_layout(data)
 +    frameworks = path/"Frameworks"
 +    names = set()
 +    for fw in frameworks.glob("*.framework"):
@@ -23213,7 +24194,9 @@ index 0000000000000000000000000000000000000000..2d281b7cd59b35cb9d723ba1c0891bd9
 +        meta=plistlib.loads(z.read(roots[0]))
 +        executable=root+check_info(meta)
 +        assert z.getinfo(executable).file_size >= 65536, "main executable is unexpectedly small"
-+        verify_device_macho(z.read(executable))
++        data = z.read(executable)
++        verify_device_macho(data)
++        check_main_signing_layout(data)
 +        names=set()
 +        for fw in PS1|PS2:
 +            prefix=root+"Frameworks/"+fw+"/"
@@ -23245,7 +24228,7 @@ index 0000000000000000000000000000000000000000..2d281b7cd59b35cb9d723ba1c0891bd9
 +        print(f"Verification failed: {e}",file=sys.stderr)
 +        sys.exit(1)
 diff --git a/Tuist/ProjectDescriptionHelpers/DevSettings.swift b/Tuist/ProjectDescriptionHelpers/DevSettings.swift
-index 89d0b1f30ca6faffc5dd7e997f2f85f033c94623..46994c9c4e02fdc59c1355c211879e93a6dcb4c8 100644
+index 89d0b1f..46994c9 100644
 --- a/Tuist/ProjectDescriptionHelpers/DevSettings.swift
 +++ b/Tuist/ProjectDescriptionHelpers/DevSettings.swift
 @@ -152,6 +152,18 @@ public enum DevSettings {
@@ -23298,7 +24281,7 @@ index 89d0b1f30ca6faffc5dd7e997f2f85f033c94623..46994c9c4e02fdc59c1355c211879e93
          return .settings(
              base: base,
 diff --git a/Tuist/ProjectDescriptionHelpers/FocusedApp.swift b/Tuist/ProjectDescriptionHelpers/FocusedApp.swift
-index 046a16d78b4e318b3e60ea26664e8387484a3f24..94a46b2166900beedaef8787cc94a0ead65616c2 100644
+index 046a16d..94a46b2 100644
 --- a/Tuist/ProjectDescriptionHelpers/FocusedApp.swift
 +++ b/Tuist/ProjectDescriptionHelpers/FocusedApp.swift
 @@ -46,7 +46,8 @@ public struct FocusedApp {
@@ -23354,7 +24337,7 @@ index 046a16d78b4e318b3e60ea26664e8387484a3f24..94a46b2166900beedaef8787cc94a0ea
          return catalog.filter(\.isEnabled)
      }
 diff --git a/Tuist/ProjectDescriptionHelpers/LibretroCores.swift b/Tuist/ProjectDescriptionHelpers/LibretroCores.swift
-index 07503ce25654404976a2e2fa6e13bfa0c971976e..e5319345dfc3835294b81d137c867d94ef59926f 100644
+index 07503ce..e531934 100644
 --- a/Tuist/ProjectDescriptionHelpers/LibretroCores.swift
 +++ b/Tuist/ProjectDescriptionHelpers/LibretroCores.swift
 @@ -37,6 +37,14 @@ public enum LibretroCores {
@@ -23372,3 +24355,107 @@ index 07503ce25654404976a2e2fa6e13bfa0c971976e..e5319345dfc3835294b81d137c867d94
              /bin/bash "${repo}/CoresRetro/RetroArch/scripts/make_frameworks_retroarch.sh" "${repo}/CoresRetro/RetroArch" "${DERIVED_FILE_DIR}/urls.txt"
              # make_frameworks_retroarch.sh always adds cores.yml "local: true" cores; keep only the
              # focused list. A framework is <name with _ as .>.framework (snes9x_libretro -> snes9x.libretro).
+diff --git a/PVUI/Sources/PVUIBase/PVGLViewController/SystemIdentifier+ScalingMode.swift b/PVUI/Sources/PVUIBase/PVGLViewController/SystemIdentifier+ScalingMode.swift
+index 7a157e9..20e0a86 100644
+--- a/PVUI/Sources/PVUIBase/PVGLViewController/SystemIdentifier+ScalingMode.swift
++++ b/PVUI/Sources/PVUIBase/PVGLViewController/SystemIdentifier+ScalingMode.swift
+@@ -30,7 +30,15 @@ public extension SystemIdentifier {
+     /// `PVThinLibretroCore.applyPlatformDefaults()` produces a
+     /// landscape-friendly fill that uses the whole screen.
+     var defaultScalingMode: ScalingMode {
++        defaultScalingMode(isZ: Bundle.main.object(forInfoDictionaryKey: "PVZEmulator") as? Bool == true)
++    }
++
++    /// Z's PS2 controller opening must show the entire game picture edge-to-edge.
++    /// The explicit scaling preference still wins in the Metal renderer.
++    func defaultScalingMode(isZ: Bool) -> ScalingMode {
+         switch self {
++        case .PS2 where isZ:
++            return .stretch
+         case .DS:
+             return .stretch
+         default:
+diff --git a/Scripts/z-emulator/test_viewport_fill.py b/Scripts/z-emulator/test_viewport_fill.py
+new file mode 100644
+index 0000000..fa61b06
+--- /dev/null
++++ b/Scripts/z-emulator/test_viewport_fill.py
+@@ -0,0 +1,78 @@
++"""Regression: Z PS2 fills the controller opening without clipping controls or game pixels."""
++import json
++import pathlib
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++SKIN = ROOT / "PVUI/Sources/PVUIBase/Resources/DefaultSkins/Z-DualShock.deltaskin"
++UI = ROOT / "PVUI/Sources/PVUIBase"
++POLICY = UI / "PVGLViewController/SystemIdentifier+ScalingMode.swift"
++
++class ViewportFillTests(unittest.TestCase):
++    def test_production_integration(self):
++        data = json.loads((SKIN / "info.json").read_text())
++        for trait in ("standard", "edgeToEdge"):
++            for orient in ("portrait", "landscape"):
++                rep = data["representations"]["iphone"][trait][orient]
++                self.assertIs(rep["screens"][0]["maintainAspectRatio"], False)
++                self.assertEqual(rep["screens"][0]["outputFrame"], rep["gameScreenFrame"])
++        gen = (ROOT / "Scripts/z-emulator/generate_controller_skin.py").read_text()
++        self.assertIn('"maintainAspectRatio":False', gen)
++        policy = POLICY.read_text()
++        self.assertIn('case .PS2 where isZ:', policy)
++        self.assertIn('object(forInfoDictionaryKey: "PVZEmulator")', policy)
++        metal = (UI / "PVGLViewController/PVMetalViewController.swift").read_text()
++        self.assertLess(metal.index("if Defaults[.userExplicitlySetScalingMode]"), metal.index("let systemDefault = sysID.defaultScalingMode"))
++        self.assertIn("case .stretch, .nonLinearStretch, .aspectFill:\n            return full", metal)
++        controller = (UI / "Controller/PVEmulatorViewController+DeltaSkinScreen.swift").read_text()
++        self.assertIn("guard Defaults[.userExplicitlySetScalingMode] else { return container }", controller)
++        self.assertIn("guard !scalingMode.fillsContainer else { return container }", controller)
++
++    @unittest.skipUnless(shutil.which("swiftc"), "Swift compiler unavailable")
++    def test_production_swift_layout(self):
++        # Compile the real portable policy and frame calculation; omit only dependencies
++        # on iOS app modules / Defaults serialization, and provide system enum stubs.
++        scaling = (ROOT / "PVSettings/Sources/PVSettings/Settings/Model/ScalingMode.swift").read_text()
++        scaling = scaling.split("public extension Defaults.Keys {")[0]
++        scaling = scaling.replace("import Defaults\n", "").replace("UserDefaultsRepresentable, Defaults.Serializable, ", "")
++        policy = POLICY.read_text().replace("import PVSettings\n", "").replace("import PVSystems\n", "")
++        geo = (UI / "Controller/SkinViewportGeometry.swift").read_text()
++        geo = "enum SkinViewportGeometry {\n" + geo.split("    static let rendererInsets = Insets.zero", 1)[1]
++        geo = geo.replace("enum SkinViewportGeometry {\n\n", "enum SkinViewportGeometry {\n    static let rendererInsets = Insets.zero\n", 1)
++        if "static let rendererInsets" not in geo:
++            geo = geo.replace("enum SkinViewportGeometry {", "enum SkinViewportGeometry {\n    static let rendererInsets = Insets.zero", 1)
++        checks = """
++public enum SystemIdentifier { case DS, PS2, PSX, Unknown }
++precondition(SystemIdentifier.PS2.defaultScalingMode(isZ: true) == .stretch)
++precondition(SystemIdentifier.PS2.defaultScalingMode(isZ: false) == .aspectFit)
++precondition(SystemIdentifier.PSX.defaultScalingMode(isZ: true) == .aspectFit)
++precondition(SystemIdentifier.DS.defaultScalingMode(isZ: false) == .stretch)
++let cases: [(CGSize, CGSize, CGRect, Bool)] = [
++ (CGSize(width:706,height:1536), CGSize(width:600,height:1304), CGRect(x:12,y:62,width:576,height:432), true),
++ (CGSize(width:2048,height:942), CGSize(width:1304,height:600), CGRect(x:239,y:35,width:826,height:500), false)
++]
++func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a-b)<0.001 }
++for (device, mapping, opening, portrait) in cases {
++ let skin = SkinViewportGeometry.skinImageFrame(containerSize:device,mappingSize:mapping,restsOnBottomEdge:portrait)!
++ let screen = SkinViewportGeometry.screenFrame(opening,mappingSize:mapping,in:skin)
++ for aspect in [CGFloat(4.0/3.0),CGFloat(16.0/9.0),CGFloat(640.0/448.0)] {
++  let mode = SystemIdentifier.PS2.defaultScalingMode(isZ:true)
++  let full = ScalingModeLayout.frame(for:mode,container:screen.size,contentAspect:aspect,nativePixelHeight:448,screenScale:3).offsetBy(dx:screen.minX,dy:screen.minY)
++  precondition(near(full.minX,screen.minX) && near(full.minY,screen.minY) && near(full.width,screen.width) && near(full.height,screen.height))
++  let fitted = ScalingModeLayout.frame(for:.aspectFit,container:screen.size,contentAspect:aspect,nativePixelHeight:448,screenScale:3)
++  precondition(fitted.width <= screen.width+0.001 && fitted.height <= screen.height+0.001)
++  if abs(screen.width/screen.height-aspect)>0.01 { precondition(fitted.width<screen.width-0.01 || fitted.height<screen.height-0.01) }
++  print(portrait ? "portrait" : "landscape", aspect, "source fills",full)
++ }
++}
++"""
++        with tempfile.TemporaryDirectory() as tmp:
++            p=pathlib.Path(tmp)
++            (p/"main.swift").write_text(scaling+"\n"+policy+"\n"+geo+"\n"+checks)
++            subprocess.run(["swiftc",str(p/"main.swift"),"-o",str(p/"check")],check=True)
++            subprocess.run([str(p/"check")],check=True)
++
++if __name__=="__main__": unittest.main()
